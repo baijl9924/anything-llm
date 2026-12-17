@@ -4,7 +4,11 @@ const {
   userFromSession,
   safeJsonParse,
 } = require("../utils/http");
-const { moveProcessedDocsToFolder } = require("../utils/files");
+const {
+  moveProcessedDocsToFolder,
+  normalizeFolderName,
+  removeHotdirFile,
+} = require("../utils/files");
 const { Workspace } = require("../models/workspace");
 const { Document } = require("../models/documents");
 const { DocumentVectors } = require("../models/vectors");
@@ -130,6 +134,12 @@ function workspaceEndpoints(app) {
     ],
     async function (request, response) {
       try {
+        if (!request.file) {
+          return response
+            .status(400)
+            .json({ success: false, error: "No file uploaded." })
+            .end();
+        }
         const Collector = new CollectorApi();
         const { originalname, filename: hotdirFilename } = request.file;
 
@@ -137,7 +147,19 @@ function workspaceEndpoints(app) {
         // request.body that were appended BEFORE the file part, so the client
         // must append folderName/metadata first. See FileUploadProgress.
         const { folderName = null, metadata: _metadata = "{}" } =
-          reqBody(request);
+          reqBody(request) || {};
+
+        let targetFolderName = null;
+        if (!!folderName) {
+          try {
+            targetFolderName = normalizeFolderName(folderName);
+          } catch (e) {
+            return response
+              .status(400)
+              .json({ success: false, error: e.message })
+              .end();
+          }
+        }
 
         const metadata =
           typeof _metadata === "string"
@@ -169,7 +191,8 @@ function workspaceEndpoints(app) {
 
         // When the upload is part of a folder upload, move the processed
         // documents from their default location into the target folder.
-        if (!!folderName) moveProcessedDocsToFolder(documents, folderName);
+        if (!!targetFolderName)
+          moveProcessedDocsToFolder(documents, targetFolderName);
 
         Collector.log(
           `Document ${originalname} uploaded processed and successfully. It is now available in documents.`
@@ -179,7 +202,7 @@ function workspaceEndpoints(app) {
           "document_uploaded",
           {
             documentName: originalname,
-            ...(folderName ? { folder: folderName } : {}),
+            ...(targetFolderName ? { folder: targetFolderName } : {}),
           },
           response.locals?.user?.id
         );
@@ -187,6 +210,8 @@ function workspaceEndpoints(app) {
       } catch (e) {
         console.error(e.message, e);
         response.sendStatus(500).end();
+      } finally {
+        removeHotdirFile(request.file?.path);
       }
     }
   );
@@ -895,6 +920,12 @@ function workspaceEndpoints(app) {
     ],
     async function (request, response) {
       try {
+        if (!request.file) {
+          return response
+            .status(400)
+            .json({ success: false, error: "No file uploaded." })
+            .end();
+        }
         const currWorkspace = response.locals.workspace;
         const Collector = new CollectorApi();
         const { originalname, filename: hotdirFilename } = request.file;
@@ -953,6 +984,8 @@ function workspaceEndpoints(app) {
       } catch (e) {
         console.error(e.message, e);
         response.sendStatus(500).end();
+      } finally {
+        removeHotdirFile(request.file?.path);
       }
     }
   );
@@ -962,16 +995,12 @@ function workspaceEndpoints(app) {
     [
       validatedRequest,
       flexPermissionValid(PERMISSIONS.documentsManage),
-      handleFileUpload,
+      validWorkspaceSlug,
     ],
     async function (request, response) {
       try {
-        const { slug = null } = request.params;
-        const body = reqBody(request);
-        const user = await userFromSession(request, response);
-        const currWorkspace = multiUserMode(response)
-          ? await Workspace.getWithUser(user, { slug })
-          : await Workspace.get({ slug });
+        const currWorkspace = response.locals.workspace;
+        const body = reqBody(request) || {};
 
         if (!currWorkspace || !body.documentLocation)
           return response.sendStatus(400).end();

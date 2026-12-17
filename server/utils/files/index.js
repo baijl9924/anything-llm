@@ -406,13 +406,14 @@ function normalizePath(filepath = "") {
  * @throws {Error} if the name is empty or contains a path separator
  */
 function normalizeFolderName(folderName = "") {
+  if (typeof folderName !== "string") throw new Error("Invalid folder name.");
   // Leading/trailing separators ("/reports", "reports/") were always dropped
   // by path.join, so keep accepting them.
-  const folder = normalizePath(String(folderName ?? "")).replace(
-    /^[\\/]+|[\\/]+$/g,
-    ""
-  );
-  if (!folder) throw new Error("Invalid folder name.");
+  const folder = normalizePath(folderName)
+    .replace(/^[\\/]+|[\\/]+$/g, "")
+    .trim();
+  if (!folder || folder === "." || folder === "..")
+    throw new Error("Invalid folder name.");
   if (/[\\/]/.test(folder))
     throw new Error("Folder name cannot contain path separators.");
   return folder;
@@ -1010,6 +1011,42 @@ function chatHistoryAttachments(response = {}) {
   ];
 }
 
+/**
+ * Removes a temporary uploaded file from the collector hotdir if it resolves
+ * strictly inside the hotdir and is a regular file (never directories,
+ * symlinks, or the reserved `__HOTDIR__.md` marker). Missing files are ignored.
+ * @param {string|null|undefined} filePath
+ * @returns {boolean} True if a file was removed, false otherwise.
+ */
+function removeHotdirFile(filePath) {
+  if (!filePath || typeof filePath !== "string") return false;
+  const currentHotdir =
+    process.env.NODE_ENV === "development"
+      ? path.resolve(__dirname, `../../../collector/hotdir`)
+      : process.env.STORAGE_DIR
+        ? path.resolve(process.env.STORAGE_DIR, `../../collector/hotdir`)
+        : null;
+  if (!currentHotdir) return false;
+
+  const resolvedPath = path.resolve(filePath);
+  if (!isWithin(currentHotdir, resolvedPath)) return false;
+  const basename = path.basename(resolvedPath);
+  if (basename.toLowerCase() === "__hotdir__.md") return false;
+
+  try {
+    const realpath = fs.realpathSync.native || fs.realpathSync;
+    const realHotdir = realpath(currentHotdir);
+    const realParent = realpath(path.dirname(resolvedPath));
+    if (path.relative(realHotdir, realParent) !== "") return false;
+    const canonicalPath = path.join(realParent, basename);
+    if (!fs.lstatSync(canonicalPath).isFile()) return false;
+    fs.unlinkSync(canonicalPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 module.exports = {
   findDocumentInDocuments,
   cachedVectorInformation,
@@ -1025,6 +1062,7 @@ module.exports = {
   purgeEntireVectorCache,
   getDocumentsByFolder,
   hotdirPath,
+  removeHotdirFile,
   sanitizeFileName,
   generatedImagesPath,
   saveGeneratedImage,

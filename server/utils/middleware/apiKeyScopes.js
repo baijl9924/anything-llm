@@ -443,6 +443,14 @@ async function authorize(request, response) {
   return rule.user ? loadTargetUser(request, response, rule) : null;
 }
 
+function cleanupUploadedFile(request) {
+  if (!request?.file?.path) return;
+  if (process.env.NODE_ENV !== "development" && !process.env.STORAGE_DIR)
+    return;
+  const { removeHotdirFile } = require("../files");
+  removeHotdirFile(request.file.path);
+}
+
 /**
  * Upload bodies are multipart and only parsed after `validApiKey`, so the
  * upload routes run this once the body is available. A key limited to
@@ -455,23 +463,38 @@ async function validUploadWorkspaces(request, response, next) {
   const { apiKey } = response.locals;
   if (ApiKey.workspaceLimit(apiKey) === null) return next();
 
-  const denied = (error) =>
-    response.status(403).json({ success: false, error });
+  const denied = (error) => {
+    cleanupUploadedFile(request);
+    return response.status(403).json({ success: false, error });
+  };
   const addToWorkspaces = bodyField(request, "addToWorkspaces");
   if (!addToWorkspaces)
     return denied(
       "This api key is limited to specific workspaces, so addToWorkspaces is required."
     );
+  if (typeof addToWorkspaces !== "string")
+    return denied(
+      "This api key is not permitted to access one or more workspaces in addToWorkspaces."
+    );
 
   // Parsed the same way `Document.api.uploadToWorkspace` reads the list.
   const slugs = [
     ...new Set(
-      String(addToWorkspaces)
-        .split(",")
-        .map((slug) => slug.trim().toLowerCase())
+      addToWorkspaces.split(",").map((slug) => slug.trim().toLowerCase())
     ),
   ];
-  const workspaces = await Workspace.where({ slug: { in: slugs } });
+  let workspaces;
+  try {
+    workspaces = await Workspace.where({ slug: { in: slugs } });
+  } catch (error) {
+    console.error(error.message, error);
+    cleanupUploadedFile(request);
+    return response.status(500).json({
+      success: false,
+      error: "Could not validate workspace permissions.",
+    });
+  }
+
   const permitted =
     workspaces.length === slugs.length &&
     workspaces.every(({ id }) => ApiKey.canAccessWorkspace(apiKey, id));

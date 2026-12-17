@@ -13,6 +13,7 @@ const {
   normalizeFolderName,
   isFolderFilePath,
   viewLocalFiles,
+  removeHotdirFile,
 } = require("../../../utils/files");
 const { reqBody, safeJsonParse, queryParams } = require("../../../utils/http");
 const { EventLogs } = require("../../../models/eventLogs");
@@ -35,9 +36,14 @@ const documentsPath =
  * @returns
  */
 function validateWorkspaceSlugQuery(request, response, next) {
-  const { addToWorkspaces = "" } = reqBody(request);
+  const body =
+    typeof request.body === "string"
+      ? safeJsonParse(request.body, {})
+      : request.body;
+  const { addToWorkspaces = "" } = body || {};
   if (!addToWorkspaces) return next();
   if (typeof addToWorkspaces !== "string") {
+    removeHotdirFile(request.file?.path);
     return response
       .status(422)
       .json({
@@ -128,10 +134,16 @@ function apiDocumentEndpoints(app) {
     }
     */
       try {
+        if (!request.file) {
+          return response
+            .status(400)
+            .json({ success: false, error: "No file uploaded." })
+            .end();
+        }
         const Collector = new CollectorApi();
         const { originalname, filename: hotdirFilename } = request.file;
         const { addToWorkspaces = "", metadata: _metadata = {} } =
-          reqBody(request);
+          reqBody(request) || {};
         const metadata =
           typeof _metadata === "string"
             ? safeJsonParse(_metadata, {})
@@ -184,6 +196,8 @@ function apiDocumentEndpoints(app) {
       } catch (e) {
         console.error(e.message, e);
         response.sendStatus(500).end();
+      } finally {
+        removeHotdirFile(request.file?.path);
       }
     }
   );
@@ -282,15 +296,33 @@ function apiDocumentEndpoints(app) {
       }
       */
       try {
+        if (!request.file) {
+          return response
+            .status(400)
+            .json({ success: false, error: "No file uploaded." })
+            .end();
+        }
+
+        let targetFolderName;
+        try {
+          targetFolderName = normalizeFolderName(
+            request.params?.folderName || "custom-documents"
+          );
+        } catch (e) {
+          return response
+            .status(400)
+            .json({ success: false, error: e.message })
+            .end();
+        }
+
         const { originalname, filename: hotdirFilename } = request.file;
         const { addToWorkspaces = "", metadata: _metadata = {} } =
-          reqBody(request);
+          reqBody(request) || {};
         const metadata =
           typeof _metadata === "string"
             ? safeJsonParse(_metadata, {})
             : _metadata;
 
-        const folderName = request.params?.folderName || "custom-documents";
         const Collector = new CollectorApi();
         const processingOnline = await Collector.online();
         if (!processingOnline) {
@@ -318,7 +350,7 @@ function apiDocumentEndpoints(app) {
 
         // For each processed document, check if it is already in the desired folder.
         // If not, move it using similar logic as in the move-files endpoint.
-        const folder = moveProcessedDocsToFolder(documents, folderName);
+        const folder = moveProcessedDocsToFolder(documents, targetFolderName);
 
         Collector.log(
           `Document ${originalname} uploaded, processed, and moved to folder ${folder} successfully.`
@@ -344,6 +376,8 @@ function apiDocumentEndpoints(app) {
       } catch (e) {
         console.error(e.message, e);
         response.sendStatus(500).end();
+      } finally {
+        removeHotdirFile(request.file?.path);
       }
     }
   );

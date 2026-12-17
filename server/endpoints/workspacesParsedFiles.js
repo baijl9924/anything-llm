@@ -1,4 +1,5 @@
 const { reqBody, multiUserMode, userFromSession } = require("../utils/http");
+const { removeHotdirFile } = require("../utils/files");
 const { handleFileUpload } = require("../utils/files/multer");
 const { validatedRequest } = require("../utils/middleware/validatedRequest");
 const { Telemetry } = require("../models/telemetry");
@@ -171,6 +172,11 @@ function workspaceParsedFilesEndpoints(app) {
     ],
     async function (request, response) {
       try {
+        if (!request.file) {
+          return response
+            .status(400)
+            .json({ success: false, error: "No file uploaded." });
+        }
         const user = await userFromSession(request, response);
         const workspace = response.locals.workspace;
         const Collector = new CollectorApi();
@@ -198,7 +204,7 @@ function workspaceParsedFilesEndpoints(app) {
         }
 
         // Get thread ID if we have a slug
-        const { threadSlug = null } = reqBody(request);
+        const { threadSlug = null } = reqBody(request) || {};
         const thread = threadSlug
           ? await WorkspaceThread.get({
               slug: String(threadSlug),
@@ -242,6 +248,8 @@ function workspaceParsedFilesEndpoints(app) {
       } catch (e) {
         console.error(e.message, e);
         return response.sendStatus(500).end();
+      } finally {
+        removeHotdirFile(request.file?.path);
       }
     }
   );
