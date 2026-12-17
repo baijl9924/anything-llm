@@ -1,4 +1,5 @@
 const { ScheduledJob } = require("../../../../../models/scheduledJob");
+const { SystemSettings } = require("../../../../../models/systemSettings");
 const { BackgroundService } = require("../../../../BackgroundWorkers");
 const { UserMetaCache } = require("../../../../userLocale");
 const {
@@ -95,6 +96,10 @@ const createScheduledJob = {
           },
 
           execute: async function (args) {
+            if (await SystemSettings.isMultiUserMode()) {
+              return "Scheduled jobs are not available in multi-user mode.";
+            }
+
             // Only offer tools that are configured and ready to use - a job
             // can't use a tool that still needs setup (e.g. Gmail without
             // credentials), exactly like the manual Scheduled Jobs UI.

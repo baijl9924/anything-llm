@@ -6,43 +6,23 @@ const { skillIsAutoApproved } = require("../../../helpers/agents");
 const { PERMISSIONS, userCan } = require("../../../permissions");
 
 /**
- * Toggling an agent's tools mid-session is an admin-only action, mirroring the
- * Agent Skills settings which only admins can manage. In multi-user mode the
- * requesting user must be an admin; single-user mode (no userId) is allowed.
+ * Toggling an agent's tools mid-session mirrors the Agent Skills settings, so
+ * in multi-user mode the requesting user must still exist, must not be
+ * suspended, must hold `agentSkills.manage`, and must still have access to the
+ * invocation's workspace. Single-user mode is always allowed.
  * @param {number|null} userId - User id from the agent invocation.
+ * @param {number|null} [workspaceId=null] - Workspace id from the agent invocation.
  * @returns {Promise<boolean>}
  */
-async function userCanToggleTools(userId = null) {
+async function userCanToggleTools(userId = null, workspaceId = null) {
   const { SystemSettings } = require("../../../../models/systemSettings");
   if (!(await SystemSettings.isMultiUserMode())) return true;
   if (!userId) return false;
 
   const { User } = require("../../../../models/user");
   const user = await User.get({ id: Number(userId) });
-  return userCan(user, PERMISSIONS.agentSkillsManage);
-}
-
-/**
- * Agent follow-ups arrive over an already-open socket rather than the HTTP chat
- * routes, so the checks those routes run on every request are repeated here
- * before each of the agent's turns (including inline /img commands): the user
- * must still exist, must not be suspended, must still have access to the
- * workspace, and must be under their 24-hour message limit.
- * Returns the reason the turn is rejected, otherwise null.
- * Single-user mode (no userId) always passes without any lookups.
- * @param {number|null} userId - User id from the agent invocation.
- * @param {number|null} workspaceId - Workspace id from the agent invocation.
- * @returns {Promise<string|null>}
- */
-async function agentTurnRejectionMessage(userId = null, workspaceId = null) {
-  if (!userId) return null;
-  const { SystemSettings } = require("../../../../models/systemSettings");
-  if (!(await SystemSettings.isMultiUserMode())) return null;
-
-  const { User } = require("../../../../models/user");
-  const user = await User.get({ id: Number(userId) });
-  if (!user) return "User no longer exists.";
-  if (user.suspended) return "User is suspended from system";
+  if (!user || user.suspended) return false;
+  if (!userCan(user, PERMISSIONS.agentSkillsManage)) return false;
 
   if (workspaceId) {
     const { Workspace } = require("../../../../models/workspace");
@@ -51,11 +31,64 @@ async function agentTurnRejectionMessage(userId = null, workspaceId = null) {
       { id: Number(workspaceId) },
       { includeDocuments: false }
     );
-    if (!workspace) return "Workspace does not exist.";
+    if (!workspace) return false;
   }
 
-  if (await User.canSendChat(user)) return null;
-  return `You have met your maximum 24 hour chat quota of ${user.dailyMessageLimit} chats. Try again later.`;
+  return true;
+}
+
+/**
+ * Agent follow-ups arrive over an already-open socket rather than the HTTP chat
+ * routes, so the checks those routes run on every request are repeated here
+ * before each of the agent's turns (including inline /img commands): the user
+ * must still exist, must not be suspended, must still have access to the
+ * workspace, and must be under their 24-hour message limit.
+ * Returns `{ rejection, user }` so callers can check per-turn permissions on
+ * the loaded user without a second lookup.
+ * Single-user mode always passes without any user lookups.
+ * @param {number|null} userId - User id from the agent invocation.
+ * @param {number|null} workspaceId - Workspace id from the agent invocation.
+ * @returns {Promise<{rejection: string|null, user: object|null}>}
+ */
+async function checkAgentTurn(userId = null, workspaceId = null) {
+  const { SystemSettings } = require("../../../../models/systemSettings");
+  if (!(await SystemSettings.isMultiUserMode()))
+    return { rejection: null, user: null };
+  if (!userId) return { rejection: "User no longer exists.", user: null };
+
+  const { User } = require("../../../../models/user");
+  const user = await User.get({ id: Number(userId) });
+  if (!user) return { rejection: "User no longer exists.", user: null };
+  if (user.suspended)
+    return { rejection: "User is suspended from system", user: null };
+
+  if (workspaceId) {
+    const { Workspace } = require("../../../../models/workspace");
+    const workspace = await Workspace.getWithUser(
+      user,
+      { id: Number(workspaceId) },
+      { includeDocuments: false }
+    );
+    if (!workspace)
+      return { rejection: "Workspace does not exist.", user: null };
+  }
+
+  if (await User.canSendChat(user)) return { rejection: null, user };
+  return {
+    rejection: `You have met your maximum 24 hour chat quota of ${user.dailyMessageLimit} chats. Try again later.`,
+    user: null,
+  };
+}
+
+/**
+ * Returns the reason an agent turn is rejected, otherwise null.
+ * @param {number|null} userId - User id from the agent invocation.
+ * @param {number|null} workspaceId - Workspace id from the agent invocation.
+ * @returns {Promise<string|null>}
+ */
+async function agentTurnRejectionMessage(userId = null, workspaceId = null) {
+  const { rejection } = await checkAgentTurn(userId, workspaceId);
+  return rejection;
 }
 
 /**
@@ -252,24 +285,29 @@ const websocket = {
 
         // Toggle a tool/skill on or off for the running agent mid-session. The
         // change applies on the agent's next turn. Returns true once handled so
-        // the socket message router stops further dispatch. Toggling is an
-        // admin-only action, so the message is claimed but only applied once
+        // the socket message router stops further dispatch. Toggling requires
+        // `agentSkills.manage`, so the message is claimed but only applied once
         // the requesting user is authorized.
         socket.handleToolToggle = (message) => {
           const data = safeJsonParse(message, {});
           if (data?.type !== "agentToolToggle") return false;
 
-          userCanToggleTools(userId).then((authorized) => {
-            if (!authorized)
-              return console.log(
-                chalk.yellow("Ignoring agentToolToggle from a non-admin user.")
-              );
-            aibitat.toggleAgentTool?.({
-              skill: data.skill,
-              enabled: data.enabled,
-              serverName: data.serverName || null,
-            });
-          });
+          userCanToggleTools(userId, workspaceId)
+            .then((authorized) => {
+              if (!authorized)
+                return console.log(
+                  chalk.yellow(
+                    "Ignoring agentToolToggle from an unauthorized user."
+                  )
+                );
+              return aibitat.toggleAgentTool?.({
+                skill: data.skill,
+                enabled: data.enabled,
+                serverName:
+                  typeof data.serverName === "string" ? data.serverName : null,
+              });
+            })
+            .catch((e) => console.error("Error handling agentToolToggle:", e));
           return true;
         };
 
@@ -561,8 +599,9 @@ const websocket = {
             return;
           }
 
-          const rejectionMessage =
-            rejection ?? (await agentTurnRejectionMessage(userId, workspaceId));
+          const { rejection: rejectionMessage, user } = rejection
+            ? { rejection, user: null }
+            : await checkAgentTurn(userId, workspaceId);
           if (rejectionMessage) {
             socket.send(
               JSON.stringify({ type: "wssFailure", content: rejectionMessage })
@@ -571,12 +610,18 @@ const websocket = {
             return;
           }
 
+          const allowedAttachments =
+            Array.isArray(attachments) &&
+            (!user || userCan(user, PERMISSIONS.documentsAttach))
+              ? attachments
+              : [];
+
           // The chat session's reasoning effort can change between messages -
           // apply it before the agent's next turn.
           if (reasoningEffort !== undefined)
             await aibitat.updateReasoningEffort?.(reasoningEffort);
           await aibitat.reloadChatHistory?.();
-          await aibitat.continue(feedback, attachments);
+          await aibitat.continue(feedback, allowedAttachments);
         });
 
         /**
@@ -647,7 +692,9 @@ const websocket = {
                 clearTimeout(socketTimeout);
                 resolve({
                   feedback: data.feedback,
-                  attachments: data.attachments || [],
+                  attachments: Array.isArray(data.attachments)
+                    ? data.attachments
+                    : [],
                   // Undefined when the client did not send one, so the
                   // current effort is kept.
                   reasoningEffort: data.reasoningEffort,

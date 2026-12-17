@@ -135,6 +135,24 @@ describe("websocket plugin handleFeedback", () => {
     await expect(pending).resolves.toEqual({ feedback: "look", attachments });
   });
 
+  it("normalizes non-array attachments to an empty array", async () => {
+    const { socket } = setupPlugin();
+    const { pending } = awaitFeedback(socket);
+
+    await socket.handleFeedback(
+      JSON.stringify({
+        type: "awaitingFeedback",
+        feedback: "look",
+        attachments: "not-an-array",
+      })
+    );
+
+    await expect(pending).resolves.toEqual({
+      feedback: "look",
+      attachments: [],
+    });
+  });
+
   it("resolves with exit when no feedback arrives before the timeout", async () => {
     const { socket } = setupPlugin();
     const { pending } = awaitFeedback(socket);
@@ -265,6 +283,160 @@ describe("websocket plugin handleToolToggle", () => {
       serverName: null,
     });
   });
+
+  describe("in multi-user mode", () => {
+    const { SystemSettings } = require("../../../../../models/systemSettings");
+    const { User } = require("../../../../../models/user");
+    const { Workspace } = require("../../../../../models/workspace");
+
+    const toggleFrame = JSON.stringify({
+      type: "agentToolToggle",
+      skill: "web-browsing",
+      enabled: true,
+    });
+
+    beforeEach(() => {
+      SystemSettings.isMultiUserMode.mockResolvedValue(true);
+      jest.spyOn(User, "get").mockResolvedValue({
+        id: 1,
+        role: "admin",
+        suspended: 0,
+      });
+      jest.spyOn(Workspace, "getWithUser").mockResolvedValue({ id: 5 });
+    });
+
+    afterEach(() => {
+      jest.restoreAllMocks();
+      SystemSettings.isMultiUserMode.mockResolvedValue(false);
+    });
+
+    it("allows an active admin with workspace access", async () => {
+      const { socket, aibitat } = setupPlugin({
+        userId: 1,
+        invocation: { user_id: 1, workspace_id: 5 },
+      });
+
+      expect(socket.handleToolToggle(toggleFrame)).toBe(true);
+      await flushPromises();
+
+      expect(aibitat.toggleAgentTool).toHaveBeenCalledWith({
+        skill: "web-browsing",
+        enabled: true,
+        serverName: null,
+      });
+    });
+
+    it("allows an active custom-role user with agentSkills.manage and workspace access", async () => {
+      const customUser = {
+        id: 2,
+        role: "skill-operator",
+        permissions: ["agentSkills.manage"],
+        suspended: 0,
+      };
+      User.get.mockResolvedValue(customUser);
+      const { socket, aibitat } = setupPlugin({
+        userId: 2,
+        invocation: { user_id: 2, workspace_id: 5 },
+      });
+
+      expect(socket.handleToolToggle(toggleFrame)).toBe(true);
+      await flushPromises();
+
+      expect(Workspace.getWithUser).toHaveBeenCalledWith(
+        customUser,
+        { id: 5 },
+        { includeDocuments: false }
+      );
+      expect(aibitat.toggleAgentTool).toHaveBeenCalledWith({
+        skill: "web-browsing",
+        enabled: true,
+        serverName: null,
+      });
+    });
+
+    it("ignores a toggle from a suspended admin", async () => {
+      User.get.mockResolvedValue({ id: 1, role: "admin", suspended: 1 });
+      const { socket, aibitat } = setupPlugin({
+        userId: 1,
+        invocation: { user_id: 1, workspace_id: 5 },
+      });
+
+      expect(socket.handleToolToggle(toggleFrame)).toBe(true);
+      await flushPromises();
+
+      expect(aibitat.toggleAgentTool).not.toHaveBeenCalled();
+    });
+
+    it("ignores a toggle from a deleted user", async () => {
+      User.get.mockResolvedValue(null);
+      const { socket, aibitat } = setupPlugin({
+        userId: 1,
+        invocation: { user_id: 1, workspace_id: 5 },
+      });
+
+      expect(socket.handleToolToggle(toggleFrame)).toBe(true);
+      await flushPromises();
+
+      expect(aibitat.toggleAgentTool).not.toHaveBeenCalled();
+    });
+
+    it("ignores a toggle from a user without agentSkills.manage", async () => {
+      User.get.mockResolvedValue({ id: 3, role: "default", suspended: 0 });
+      const { socket, aibitat } = setupPlugin({
+        userId: 3,
+        invocation: { user_id: 3, workspace_id: 5 },
+      });
+
+      expect(socket.handleToolToggle(toggleFrame)).toBe(true);
+      await flushPromises();
+
+      expect(aibitat.toggleAgentTool).not.toHaveBeenCalled();
+    });
+
+    it("ignores a toggle from a user removed from the workspace", async () => {
+      User.get.mockResolvedValue({
+        id: 2,
+        role: "skill-operator",
+        permissions: ["agentSkills.manage"],
+        suspended: 0,
+      });
+      Workspace.getWithUser.mockResolvedValue(null);
+      const { socket, aibitat } = setupPlugin({
+        userId: 2,
+        invocation: { user_id: 2, workspace_id: 5 },
+      });
+
+      expect(socket.handleToolToggle(toggleFrame)).toBe(true);
+      await flushPromises();
+
+      expect(aibitat.toggleAgentTool).not.toHaveBeenCalled();
+    });
+
+    it("ignores a toggle when userId is missing", async () => {
+      const { socket, aibitat } = setupPlugin({ userId: null });
+
+      expect(socket.handleToolToggle(toggleFrame)).toBe(true);
+      await flushPromises();
+
+      expect(User.get).not.toHaveBeenCalled();
+      expect(aibitat.toggleAgentTool).not.toHaveBeenCalled();
+    });
+
+    it("handles authorization lookup errors without unhandled rejections", async () => {
+      const errorSpy = jest.spyOn(console, "error").mockImplementation();
+      User.get.mockRejectedValue(new Error("db unavailable"));
+      const { socket, aibitat } = setupPlugin({
+        userId: 1,
+        invocation: { user_id: 1, workspace_id: 5 },
+      });
+
+      expect(socket.handleToolToggle(toggleFrame)).toBe(true);
+      await flushPromises();
+
+      expect(aibitat.toggleAgentTool).not.toHaveBeenCalled();
+      expect(errorSpy).toHaveBeenCalled();
+    });
+  });
 });
 
 describe("websocket plugin chat history reload", () => {
@@ -352,7 +524,7 @@ describe("websocket plugin follow-up access and quota", () => {
   const overLimitUser = { id: 7, role: "default", dailyMessageLimit: 3 };
 
   /** Runs one interrupt round trip for an invocation owned by user 7. */
-  async function replyWithQuota(feedback = "next") {
+  async function replyWithQuota(feedback = "next", extra = {}) {
     const { socket, aibitat } = setupPlugin({
       userId: 7,
       invocation: { user_id: 7, workspace_id: 5, workspace: { id: 5 } },
@@ -363,7 +535,7 @@ describe("websocket plugin follow-up access and quota", () => {
     const done = onInterrupt({ from: "USER", to: "@agent" });
     await flushPromises();
     await socket.handleFeedback(
-      JSON.stringify({ type: "awaitingFeedback", feedback })
+      JSON.stringify({ type: "awaitingFeedback", feedback, ...extra })
     );
     // An accepted /img leaves the session waiting, so the interrupt never settles.
     if (socket.handleFeedback) await flushPromises();
@@ -473,6 +645,75 @@ describe("websocket plugin follow-up access and quota", () => {
       { id: 5 },
       { includeDocuments: false }
     );
+  });
+
+  it("strips follow-up attachments when the user lacks documents.attach", async () => {
+    const attachments = [{ name: "secret.png", mime: "image/png" }];
+    WorkspaceChats.count.mockResolvedValue(0);
+    User.get.mockResolvedValue({
+      id: 7,
+      role: "chat-only",
+      permissions: [],
+      dailyMessageLimit: 3,
+    });
+
+    const { aibitat } = await replyWithQuota("look at this", { attachments });
+
+    expect(User.get).toHaveBeenCalledTimes(1);
+    expect(aibitat.continue).toHaveBeenCalledWith("look at this", []);
+  });
+
+  it("keeps follow-up attachments when the user has documents.attach", async () => {
+    const attachments = [{ name: "ok.png", mime: "image/png" }];
+    WorkspaceChats.count.mockResolvedValue(0);
+    User.get.mockResolvedValue({
+      id: 7,
+      role: "attacher",
+      permissions: ["documents.attach"],
+      dailyMessageLimit: 3,
+    });
+
+    const { aibitat } = await replyWithQuota("look at this", { attachments });
+
+    expect(User.get).toHaveBeenCalledTimes(1);
+    expect(aibitat.continue).toHaveBeenCalledWith("look at this", attachments);
+  });
+
+  it("keeps follow-up attachments in single-user mode", async () => {
+    const attachments = [{ name: "local.png", mime: "image/png" }];
+    SystemSettings.isMultiUserMode.mockResolvedValue(false);
+
+    const { aibitat } = await replyWithQuota("look at this", { attachments });
+
+    expect(User.get).not.toHaveBeenCalled();
+    expect(aibitat.continue).toHaveBeenCalledWith("look at this", attachments);
+  });
+
+  it("rejects follow-up turns in multi-user mode when userId is missing", async () => {
+    const { socket, aibitat } = setupPlugin({
+      userId: null,
+      invocation: { user_id: null, workspace_id: 5, workspace: { id: 5 } },
+    });
+    aibitat.continue = jest.fn(async () => {});
+
+    const onInterrupt = aibitat.onInterrupt.mock.calls[0][0];
+    const done = onInterrupt({ from: "USER", to: "@agent" });
+    await flushPromises();
+    await socket.handleFeedback(
+      JSON.stringify({
+        type: "awaitingFeedback",
+        feedback: "next",
+        attachments: [{ name: "secret.png", mime: "image/png" }],
+      })
+    );
+    await done;
+
+    expect(JSON.parse(socket.send.mock.calls.at(-1)[0])).toEqual({
+      type: "wssFailure",
+      content: "User no longer exists.",
+    });
+    expect(socket.close).toHaveBeenCalledTimes(1);
+    expect(aibitat.continue).not.toHaveBeenCalled();
   });
 });
 

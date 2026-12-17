@@ -5,6 +5,7 @@ const {
 } = require("../../models/workspaceAgentInvocation");
 const { WorkspaceParsedFiles } = require("../../models/workspaceParsedFiles");
 const { User } = require("../../models/user");
+const { SystemSettings } = require("../../models/systemSettings");
 const { Workspace } = require("../../models/workspace");
 const { WorkspaceChats } = require("../../models/workspaceChats");
 const { WorkspaceChatSummary } = require("../../models/workspaceChatSummary");
@@ -18,6 +19,8 @@ const { safeJsonParse } = require("../http");
 const {
   USER_AGENT,
   WORKSPACE_AGENT,
+  SINGLE_USER_ONLY_SKILLS,
+  SKILL_FILTER_CONFIG,
   resolveAgentSkill,
   skillToolsFromSettings,
 } = require("./defaults");
@@ -33,6 +36,26 @@ const {
   usesModelRouter,
 } = require("../helpers/reasoningEffort");
 const { DocumentManager } = require("../DocumentManager");
+
+// Internal lifecycle plugins wired by createAIbitat; never toggleable mid-session.
+const INTERNAL_AGENT_PLUGINS = new Set([
+  AgentPlugins.websocket.name,
+  AgentPlugins.chatHistory.name,
+  AgentPlugins.modelRouterCooldown.name,
+]);
+
+/**
+ * Resolve a loadable entry (e.g. `parent#child` or camelCase `AgentPlugins`
+ * alias) to its canonical top-level plugin name for policy checks.
+ * @param {string} entry
+ * @returns {string}
+ */
+function canonicalPluginName(entry) {
+  const rawParent = entry.split("#")[0];
+  return Object.prototype.hasOwnProperty.call(AgentPlugins, rawParent)
+    ? AgentPlugins[rawParent].name
+    : rawParent;
+}
 
 class AgentHandler {
   #invocationUUID;
@@ -662,7 +685,10 @@ class AgentHandler {
     // Load child plugin
     if (name.includes("#")) {
       const [parent, childPluginName] = name.split("#");
-      if (!Object.prototype.hasOwnProperty.call(AgentPlugins, parent)) {
+      if (
+        !Object.prototype.hasOwnProperty.call(AgentPlugins, parent) ||
+        !Array.isArray(AgentPlugins[parent]?.plugin)
+      ) {
         this.log(
           `${parent} is not a valid plugin. Skipping inclusion to agent cluster.`
         );
@@ -798,8 +824,13 @@ class AgentHandler {
    * @param {boolean} [params.enabled=true] - Whether the tool should be enabled.
    * @param {string|null} [params.serverName=null] - MCP server name; required to enable an MCP tool.
    */
-  async #toggleAgentTool({ skill, enabled = true, serverName = null }) {
-    if (!skill || !this.aibitat?.agents.has(WORKSPACE_AGENT.name)) return;
+  async #toggleAgentTool({ skill, enabled = true, serverName = null } = {}) {
+    if (
+      typeof skill !== "string" ||
+      !skill ||
+      !this.aibitat?.agents.has(WORKSPACE_AGENT.name)
+    )
+      return;
     const agent = () => this.aibitat.agents.get(WORKSPACE_AGENT.name);
 
     const tools = await skillToolsFromSettings(skill);
@@ -814,8 +845,43 @@ class AgentHandler {
     }
 
     const { loadable, registered } = resolveAgentSkill(skill, { serverName });
+    if (loadable.some((entry) => typeof entry !== "string")) return;
+
+    const canonicalParents = [
+      ...new Set(loadable.map((entry) => canonicalPluginName(entry))),
+    ];
+
+    if (canonicalParents.some((name) => INTERNAL_AGENT_PLUGINS.has(name))) {
+      this.log(`Ignoring mid-session toggle for internal plugin ${skill}.`);
+      return;
+    }
 
     if (enabled) {
+      if (
+        canonicalParents.some((name) => SINGLE_USER_ONLY_SKILLS.has(name)) &&
+        (await SystemSettings.isMultiUserMode())
+      ) {
+        this.log(
+          `Ignoring mid-session toggle for single-user-only skill ${skill} in multi-user mode.`
+        );
+        return;
+      }
+
+      for (const name of canonicalParents) {
+        const filterConfig = Object.prototype.hasOwnProperty.call(
+          SKILL_FILTER_CONFIG,
+          name
+        )
+          ? SKILL_FILTER_CONFIG[name]
+          : null;
+        if (filterConfig && !(await filterConfig.getAvailability())) {
+          this.log(
+            `Ignoring mid-session toggle for unavailable skill ${skill}.`
+          );
+          return;
+        }
+      }
+
       for (const entry of loadable) {
         if (!agent().functions.includes(entry)) agent().functions.push(entry);
         await this.#attachPluginByName(entry, this.#args);

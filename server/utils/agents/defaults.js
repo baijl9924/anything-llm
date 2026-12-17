@@ -296,6 +296,8 @@ async function skillToolsFromSettings(skill = "") {
 module.exports = {
   USER_AGENT,
   WORKSPACE_AGENT,
+  SINGLE_USER_ONLY_SKILLS,
+  SKILL_FILTER_CONFIG,
   agentSkillsFromSystemSettings,
   resolveAgentSkill,
   skillToolsFromSettings,
