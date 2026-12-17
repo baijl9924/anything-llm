@@ -28,7 +28,7 @@ function agentFlowEndpoints(app) {
         if (!flow || !flow.success)
           return response
             .status(200)
-            .json({ flow: null, error: flow.error || "Failed to save flow" });
+            .json({ flow: null, error: flow?.error || "Failed to save flow" });
 
         if (!uuid) {
           await Telemetry.sendTelemetry("agent_flow_created", {
@@ -180,12 +180,13 @@ function agentFlowEndpoints(app) {
         }
 
         flow.config.active = active;
-        const { success } = AgentFlows.saveFlow(flow.name, flow.config, uuid);
+        const saved = AgentFlows.saveFlow(flow.name, flow.config, uuid);
 
-        if (!success) {
-          return response
-            .status(500)
-            .json({ success: false, error: "Failed to update flow" });
+        if (!saved?.success) {
+          return response.status(500).json({
+            success: false,
+            error: saved?.error || "Failed to update flow",
+          });
         }
 
         return response.json({ success: true, flow });

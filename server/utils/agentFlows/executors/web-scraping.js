@@ -12,6 +12,9 @@ async function executeWebScraping(config, context) {
 
   const { url, captureAs = "text", enableSummarization = true } = config;
   const { introspect, logger, aibitat } = context;
+  const abortSignal = aibitat?.abortController?.signal;
+  abortSignal?.throwIfAborted();
+
   logger(
     `\x1b[43m[AgentFlowToolExecutor]\x1b[0m - executing Web Scraping block`
   );
@@ -22,12 +25,21 @@ async function executeWebScraping(config, context) {
 
   const captureMode = captureAs === "querySelector" ? "html" : captureAs;
   introspect(`Scraping the content of ${url} as ${captureAs}`);
-  const { success, content } = await new CollectorApi()
-    .getLinkContent(url, captureMode)
-    .then((res) => {
-      if (captureAs !== "querySelector") return res;
-      return parseHTMLwithSelector(res.content, config.querySelector, context);
-    });
+  const scrapeResult = await new CollectorApi().getLinkContent(
+    url,
+    captureMode,
+    { signal: abortSignal }
+  );
+  abortSignal?.throwIfAborted();
+
+  const { success, content } =
+    !scrapeResult?.success || captureAs !== "querySelector"
+      ? scrapeResult || { success: false, content: null }
+      : parseHTMLwithSelector(
+          scrapeResult.content,
+          config.querySelector,
+          context
+        );
 
   if (!success) {
     introspect(`Could not scrape ${url}. Cannot use this page's content.`);
@@ -69,6 +81,7 @@ async function executeWebScraping(config, context) {
     content,
     aibitat,
   });
+  abortSignal?.throwIfAborted();
 
   introspect(`Successfully summarized content`);
   return summary;
@@ -82,14 +95,26 @@ async function executeWebScraping(config, context) {
  * @returns {Object} The parsed content
  */
 function parseHTMLwithSelector(html, selector = null, context) {
-  if (!selector || selector.length === 0) {
-    context.introspect("No selector provided. Returning the entire HTML.");
+  if (typeof html !== "string") {
+    return { success: false, content: null };
+  }
+  const trimmedSelector = typeof selector === "string" ? selector.trim() : "";
+  if (!trimmedSelector) {
+    context?.introspect?.("No selector provided. Returning the entire HTML.");
     return { success: true, content: html };
   }
 
   const Cheerio = require("cheerio");
   const $ = Cheerio.load(html);
-  const selectedElements = $(selector);
+  let selectedElements;
+  try {
+    selectedElements = $(trimmedSelector);
+  } catch (error) {
+    context?.introspect?.(
+      `Invalid CSS selector "${trimmedSelector}": ${error.message}`
+    );
+    return { success: false, content: null };
+  }
 
   let content;
   if (selectedElements.length === 0) {
@@ -97,8 +122,8 @@ function parseHTMLwithSelector(html, selector = null, context) {
   } else if (selectedElements.length === 1) {
     content = selectedElements.html();
   } else {
-    context.introspect(
-      `Found ${selectedElements.length} elements matching selector: ${selector}`
+    context?.introspect?.(
+      `Found ${selectedElements.length} elements matching selector: ${trimmedSelector}`
     );
     content = selectedElements
       .map((_, element) => $(element).html())

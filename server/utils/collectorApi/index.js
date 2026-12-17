@@ -295,10 +295,14 @@ class CollectorApi {
    * - Will append the options to the request body
    * @param {string} link - The link to get the content of
    * @param {"text"|"html"} captureAs - The format to capture the content as
+   * @param {Object} [options] - Optional request options
+   * @param {AbortSignal|null} [options.signal] - Optional abort signal to cancel the request
    * @returns {Promise<Object>} - The response from the collector API
    */
-  async getLinkContent(link = "", captureAs = "text") {
+  async getLinkContent(link = "", captureAs = "text", options = {}) {
     if (!link) return false;
+    const signal = options?.signal || null;
+    signal?.throwIfAborted();
 
     const data = JSON.stringify({
       link,
@@ -315,14 +319,19 @@ class CollectorApi {
         ),
       },
       body: data,
+      ...(signal ? { signal } : {}),
     })
       .then((res) => {
         if (!res.ok) throw new Error("Response could not be completed");
         return res.json();
       })
-      .then((res) => res)
+      .then((res) => {
+        signal?.throwIfAborted();
+        return res;
+      })
       .catch((e) => {
-        this.log(e.message);
+        signal?.throwIfAborted();
+        this.log(e?.message || String(e));
         return { success: false, content: null };
       });
   }

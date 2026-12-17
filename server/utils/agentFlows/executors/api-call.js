@@ -71,8 +71,18 @@ async function executeApiCall(config, context) {
       return responseText;
     }
   } catch (error) {
-    console.error(error);
-    throw new Error(`API Call failed: ${error.message}`);
+    let message;
+    if (typeof error?.message === "string" && error.message.length > 0) {
+      message = error.message;
+    } else {
+      try {
+        message = String(error);
+      } catch {
+        message = "Unknown error";
+      }
+    }
+    logger(`API Call failed: ${message}`);
+    throw new Error(`API Call failed: ${message}`);
   }
 }
 

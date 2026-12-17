@@ -39,8 +39,18 @@ async function executeLLMInstruction(config, context) {
     if (resultVariable) config.resultVariable = resultVariable;
     return completion.textResponse;
   } catch (error) {
-    logger(`LLM processing failed: ${error.message}`, error);
-    throw new Error(`LLM processing failed: ${error.message}`);
+    let message;
+    if (typeof error?.message === "string" && error.message.length > 0) {
+      message = error.message;
+    } else {
+      try {
+        message = String(error);
+      } catch {
+        message = "Unknown error";
+      }
+    }
+    logger(`LLM processing failed: ${message}`);
+    throw new Error(`LLM processing failed: ${message}`);
   }
 }
 

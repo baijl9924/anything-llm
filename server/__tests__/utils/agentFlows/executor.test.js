@@ -1,4 +1,12 @@
+jest.mock("../../../utils/agents/aibitat/providers/ai-provider", () => ({
+  contextLimit: jest.fn(() => 1000),
+}));
+
 const { FlowExecutor } = require("../../../utils/agentFlows/executor");
+const { Telemetry } = require("../../../models/telemetry");
+const { CollectorApi } = require("../../../utils/collectorApi");
+const { TokenManager } = require("../../../utils/helpers/tiktoken");
+const summarizeUtils = require("../../../utils/agents/aibitat/utils/summarize");
 
 describe("FlowExecutor: getValueFromPath", () => {
   const executor = new FlowExecutor();
@@ -222,6 +230,17 @@ describe("FlowExecutor: replaceVariables", () => {
 });
 
 describe("FlowExecutor: executeFlow", () => {
+  const originalFetch = global.fetch;
+
+  beforeEach(() => {
+    jest.spyOn(Telemetry, "sendTelemetry").mockResolvedValue();
+  });
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+    jest.restoreAllMocks();
+  });
+
   it("does not start a subsequent HTTP step after the agent stops", async () => {
     const abortController = new AbortController();
     const flow = new FlowExecutor();
@@ -242,5 +261,236 @@ describe("FlowExecutor: executeFlow", () => {
     );
     expect(execute).toHaveBeenCalledTimes(1);
     expect(result.success).toBe(false);
+  });
+
+  it("handles an abortController object without a signal property", async () => {
+    const flow = new FlowExecutor();
+    const result = await flow.executeFlow(
+      { config: { steps: [{ type: "start", config: { variables: [] } }] } },
+      {},
+      { abortController: {} }
+    );
+    expect(result.success).toBe(true);
+  });
+
+  it("redacts static secrets in real apiCall errors and handler logs without leaking to console", async () => {
+    const secret = "secret-api-token-value";
+    const logger = jest.fn();
+    const consoleErr = jest
+      .spyOn(console, "error")
+      .mockImplementation(() => {});
+    global.fetch = jest
+      .fn()
+      .mockRejectedValue(
+        new Error(`request to https://api.example.com?key=${secret} timed out`)
+      );
+
+    const flow = new FlowExecutor();
+    const result = await flow.executeFlow(
+      {
+        config: {
+          steps: [
+            {
+              type: "start",
+              config: {
+                variables: [{ name: "apiKey", value: secret, type: "static" }],
+              },
+            },
+            {
+              type: "apiCall",
+              config: {
+                url: "https://api.example.com?key=${apiKey}",
+                method: "GET",
+              },
+            },
+          ],
+        },
+      },
+      {},
+      { introspect: jest.fn(), handlerProps: { log: logger } }
+    );
+
+    expect(result.success).toBe(false);
+    expect(result.results.at(-1).error).toBe(
+      "API Call failed: request to https://api.example.com?key=[redacted] timed out"
+    );
+    expect(JSON.stringify(result)).not.toContain(secret);
+    expect(JSON.stringify(logger.mock.calls)).not.toContain(secret);
+    expect(consoleErr).not.toHaveBeenCalled();
+  });
+
+  it("redacts overlapping, URL-encoded, form-encoded, and JSON-escaped static secrets", () => {
+    const flow = new FlowExecutor();
+    flow.staticVariables = new Set(["prefix", "apiKey", "token", "pem"]);
+    flow.variables = {
+      prefix: "tok-",
+      apiKey: "tok-live-987654321",
+      token: "abc+def/ghi= j",
+      pem: 'line1\n"secret"',
+    };
+
+    expect(flow.redactStaticValues("key=tok-live-987654321&p=tok-")).toBe(
+      "key=[redacted]&p=[redacted]"
+    );
+    expect(
+      flow.redactStaticValues(
+        "url=abc%2Bdef%2Fghi%3D%20j form=abc%2Bdef%2Fghi%3D+j"
+      )
+    ).toBe("url=[redacted] form=[redacted]");
+    expect(flow.redactStaticValues('body={"k":"line1\\n\\"secret\\""}')).toBe(
+      'body={"k":"[redacted]"}'
+    );
+  });
+
+  it("safely redacts non-string error.message and handles null-prototype thrown reasons", async () => {
+    const secret = "secret-api-token-value";
+    const baseFlow = {
+      config: {
+        steps: [
+          {
+            type: "start",
+            config: {
+              variables: [{ name: "apiKey", value: secret, type: "static" }],
+            },
+          },
+          {
+            type: "apiCall",
+            config: { url: "https://example.com", method: "GET" },
+          },
+        ],
+      },
+    };
+
+    const flow1 = new FlowExecutor();
+    const realStep1 = flow1.executeStep.bind(flow1);
+    jest
+      .spyOn(flow1, "executeStep")
+      .mockImplementationOnce(realStep1)
+      .mockRejectedValueOnce({ message: { leaked: secret } });
+    const res1 = await flow1.executeFlow(
+      baseFlow,
+      {},
+      { introspect: jest.fn() }
+    );
+    expect(res1.success).toBe(false);
+    expect(typeof res1.results.at(-1).error).toBe("string");
+    expect(JSON.stringify(res1)).not.toContain(secret);
+
+    const abortController = new AbortController();
+    abortController.abort(Object.create(null));
+    const flow2 = new FlowExecutor();
+    const res2 = await flow2.executeFlow(
+      baseFlow,
+      {},
+      { abortController, introspect: jest.fn() }
+    );
+    expect(res2.success).toBe(false);
+    expect(res2.results.at(-1).error).toBe("Unknown error");
+
+    const strAbort = new AbortController();
+    strAbort.abort(`cancelled with ${secret}`);
+    const flow3 = new FlowExecutor();
+    const res3 = await flow3.executeFlow(
+      baseFlow,
+      {},
+      { abortController: strAbort, introspect: jest.fn() }
+    );
+    expect(res3.success).toBe(false);
+    expect(res3.results.at(-1).error).toBe("cancelled with [redacted]");
+  });
+
+  it("retains static secret redaction even if initialVariables or resultVariable uses the same name", async () => {
+    const secret = "secret-api-token-value";
+    const flow = new FlowExecutor();
+    const realStep = flow.executeStep.bind(flow);
+    jest
+      .spyOn(flow, "executeStep")
+      .mockImplementationOnce(realStep)
+      .mockImplementationOnce(async () => {
+        flow.variables.apiKey = "overwritten";
+        return "ok";
+      })
+      .mockRejectedValueOnce(new Error(`failed with ${secret}`));
+
+    const result = await flow.executeFlow(
+      {
+        config: {
+          steps: [
+            {
+              type: "start",
+              config: {
+                variables: [{ name: "apiKey", value: secret, type: "static" }],
+              },
+            },
+            {
+              type: "apiCall",
+              config: { method: "GET", resultVariable: "apiKey" },
+            },
+            { type: "apiCall", config: { method: "GET" } },
+          ],
+        },
+      },
+      { apiKey: "caller-override" },
+      { introspect: jest.fn(), handlerProps: { log: jest.fn() } }
+    );
+
+    expect(result.success).toBe(false);
+    expect(result.results.at(-1).error).toBe("failed with [redacted]");
+    expect(JSON.stringify(result)).not.toContain(secret);
+  });
+
+  it("stops flow and does not store empty result when web-scraping aborts during summarization", async () => {
+    const abortController = new AbortController();
+    jest
+      .spyOn(CollectorApi.prototype, "getLinkContent")
+      .mockResolvedValue({ success: true, content: "very long page body" });
+    jest
+      .spyOn(TokenManager.prototype, "countFromString")
+      .mockReturnValue(10000);
+    jest
+      .spyOn(summarizeUtils, "summarizeContent")
+      .mockImplementation(async () => {
+        abortController.abort();
+        return "";
+      });
+
+    const flow = new FlowExecutor();
+    const executeStepSpy = jest.spyOn(flow, "executeStep");
+
+    const result = await flow.executeFlow(
+      {
+        config: {
+          steps: [
+            {
+              type: "webScraping",
+              config: {
+                url: "https://example.com",
+                captureAs: "text",
+                enableSummarization: true,
+                resultVariable: "scrapedSummary",
+              },
+            },
+            {
+              type: "apiCall",
+              config: {
+                url: "https://example.com/followup",
+                method: "POST",
+              },
+            },
+          ],
+        },
+      },
+      {},
+      {
+        abortController,
+        defaultProvider: { provider: "openai", model: "gpt-4o" },
+        introspect: jest.fn(),
+        handlerProps: { log: jest.fn() },
+      }
+    );
+
+    expect(result.success).toBe(false);
+    expect(result.variables.scrapedSummary).toBeUndefined();
+    expect(executeStepSpy).toHaveBeenCalledTimes(1);
   });
 });

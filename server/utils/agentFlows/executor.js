@@ -29,6 +29,7 @@ class FlowExecutor {
   constructor() {
     this.variables = {};
     this.staticVariables = new Set();
+    this.staticSecretValues = new Set();
     this.introspect = (...args) => console.log("[introspect] ", ...args);
     this.logger = console.info;
     this.aibitat = null;
@@ -37,9 +38,14 @@ class FlowExecutor {
   attachLogging(introspectFn = null, loggerFn = null) {
     const introspect =
       introspectFn || ((...args) => console.log("[introspect] ", ...args));
+    const logger = loggerFn || console.info;
     this.introspect = (message, ...args) =>
       introspect(this.redactStaticValues(message), ...args);
-    this.logger = loggerFn || console.info;
+    this.logger = (message, ...args) =>
+      logger(
+        this.redactStaticValues(message),
+        ...args.map((arg) => this.redactStaticValues(arg))
+      );
   }
 
   /**
@@ -63,12 +69,31 @@ class FlowExecutor {
    */
   redactStaticValues(message) {
     if (typeof message !== "string") return message;
-    let redacted = message;
+    const rawValues = new Set(this.staticSecretValues);
     for (const name of this.staticVariables) {
       const value = String(this.variables[name] ?? "");
-      if (value) redacted = redacted.split(value).join("[redacted]");
+      if (value) rawValues.add(value);
     }
-    return redacted;
+
+    const candidates = new Set();
+    for (const raw of rawValues) {
+      candidates.add(raw);
+      try {
+        const encoded = encodeURIComponent(raw);
+        if (encoded && encoded !== raw) candidates.add(encoded);
+      } catch {}
+      const formEncoded = new URLSearchParams([["", raw]]).toString().slice(1);
+      if (formEncoded && formEncoded !== raw) candidates.add(formEncoded);
+      const jsonEscaped = JSON.stringify(raw).slice(1, -1);
+      if (jsonEscaped && jsonEscaped !== raw) candidates.add(jsonEscaped);
+    }
+
+    if (candidates.size === 0) return message;
+    const pattern = [...candidates]
+      .sort((a, b) => b.length - a.length)
+      .map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+      .join("|");
+    return message.replace(new RegExp(pattern, "g"), "[redacted]");
   }
 
   /**
@@ -270,11 +295,23 @@ class FlowExecutor {
         .filter((v) => v.name && v.type === "static")
         .map((v) => v.name)
     );
+    this.staticSecretValues = new Set(
+      startVariables
+        .filter((v) => v.name && v.type === "static")
+        .map((v) => String(v.value ?? ""))
+        .filter(Boolean)
+    );
 
-    // Initialize variables with both initial values and any passed-in values
+    // Initialize variables with both initial values and any passed-in values,
+    // without allowing callers to override static variables.
+    const safeInitialVariables = Object.fromEntries(
+      Object.entries(initialVariables || {}).filter(
+        ([name]) => !this.staticVariables.has(name)
+      )
+    );
     this.variables = {
       ...startVariables.reduce((acc, v) => ({ ...acc, [v.name]: v.value }), {}),
-      ...initialVariables, // This will override any default values with passed-in values
+      ...safeInitialVariables,
     };
 
     this.aibitat = aibitat;
@@ -284,7 +321,7 @@ class FlowExecutor {
 
     for (const step of flow.config.steps) {
       try {
-        aibitat?.abortController?.signal.throwIfAborted();
+        aibitat?.abortController?.signal?.throwIfAborted();
         const result = await this.executeStep(step);
 
         // If the step has directOutput, stop processing and return the result
@@ -296,7 +333,20 @@ class FlowExecutor {
 
         results.push({ success: true, result });
       } catch (error) {
-        results.push({ success: false, error: error.message });
+        let errorMessage;
+        if (typeof error?.message === "string" && error.message.length > 0) {
+          errorMessage = error.message;
+        } else {
+          try {
+            errorMessage = String(error);
+          } catch {
+            errorMessage = "Unknown error";
+          }
+        }
+        results.push({
+          success: false,
+          error: this.redactStaticValues(errorMessage),
+        });
         break;
       }
     }
