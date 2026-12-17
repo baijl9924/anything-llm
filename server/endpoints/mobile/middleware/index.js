@@ -15,24 +15,26 @@ async function validDeviceToken(request, response, next) {
     if (!token)
       return response.status(400).json({ error: "Device token is required" });
 
-    const device = await MobileDevice.get(
-      { token: String(token) },
-      { user: true }
-    );
+    const device = await MobileDevice.get({ token: String(token) });
     if (!device)
       return response.status(400).json({ error: "Device not found" });
     if (!device.approved)
       return response.status(400).json({ error: "Device not approved" });
 
-    // If the device is associated with a user then we can associate it with the locals
-    // so we can reuse it later.
-    if (device.user) {
-      if (device.user.suspended)
+    const multiUserMode = await SystemSettings.isMultiUserMode();
+    response.locals.multiUserMode = multiUserMode;
+    if (multiUserMode) {
+      if (!device.userId)
+        return response
+          .status(400)
+          .json({ error: "Device is not associated with a user" });
+      const user = await User.get({ id: Number(device.userId) });
+      if (!user) return response.status(400).json({ error: "User not found" });
+      if (user.suspended)
         return response.status(400).json({ error: "User is suspended." });
-      response.locals.user = device.user;
+      response.locals.user = user;
     }
 
-    delete device.user;
     response.locals.device = device;
     next();
   } catch (error) {

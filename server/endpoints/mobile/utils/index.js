@@ -1,6 +1,8 @@
+const { v4: uuidv4 } = require("uuid");
 const { Workspace } = require("../../../models/workspace");
 const { WorkspaceChats } = require("../../../models/workspaceChats");
 const { WorkspaceThread } = require("../../../models/workspaceThread");
+const { User } = require("../../../models/user");
 const { ApiChatHandler } = require("../../../utils/chats/apiChatHandler");
 const { writeResponseChunk } = require("../../../utils/helpers/chat/responses");
 const { reqBody } = require("../../../utils/http");
@@ -17,6 +19,8 @@ const { MobileDevice } = require("../../../models/mobileDevice");
 async function handleMobileCommand(request, response) {
   const { command } = request.params;
   const user = response.locals.user ?? null;
+  if (response.locals.multiUserMode && !user)
+    return response.status(401).json({ error: "Unauthorized" });
   const body = reqBody(request);
 
   if (command === "workspaces") {
@@ -150,7 +154,7 @@ async function handleMobileCommand(request, response) {
     const { workspaceSlug = null, threadSlug = null, message } = body;
     if (!workspaceSlug)
       return response.status(400).json({ error: "Workspace ID is required" });
-    else if (!message)
+    else if (typeof message !== "string" || !message.trim().length)
       return response.status(400).json({ error: "Message is required" });
 
     const workspace = user
@@ -172,11 +176,26 @@ async function handleMobileCommand(request, response) {
     if (threadSlug && !thread)
       return response.status(404).json({ error: "Thread not found" });
 
+    const canSendChat = !user || (await User.canSendChat(user));
+
     response.setHeader("Cache-Control", "no-cache");
     response.setHeader("Content-Type", "text/event-stream");
     response.setHeader("Access-Control-Allow-Origin", "*");
     response.setHeader("Connection", "keep-alive");
     response.flushHeaders();
+
+    if (!canSendChat) {
+      writeResponseChunk(response, {
+        id: uuidv4(),
+        type: "abort",
+        textResponse: null,
+        sources: [],
+        close: true,
+        error: `You have met your maximum 24 hour chat quota of ${user.dailyMessageLimit} chats. Try again later.`,
+      });
+      return response.end();
+    }
+
     await ApiChatHandler.streamChat({
       response,
       workspace,
@@ -186,6 +205,7 @@ async function handleMobileCommand(request, response) {
       user: user,
       sessionId: null,
       attachments: [],
+      userSlashCommands: true,
       reset: false,
     });
     // If thread was renamed emit event to the client via special `action` response.
