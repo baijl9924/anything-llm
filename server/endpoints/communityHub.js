@@ -1,6 +1,6 @@
 const { SystemSettings } = require("../models/systemSettings");
 const { validatedRequest } = require("../utils/middleware/validatedRequest");
-const { reqBody } = require("../utils/http");
+const { reqBody, multiUserMode } = require("../utils/http");
 const { CommunityHub } = require("../models/communityHub");
 const {
   communityHubDownloadsEnabled,
@@ -111,13 +111,27 @@ function communityHubEndpoints(app) {
     ],
     async (request, response) => {
       try {
-        const { options = {} } = reqBody(request);
+        const { options = {} } = reqBody(request) ?? {};
+        const safeOptions =
+          options && typeof options === "object" && !Array.isArray(options)
+            ? options
+            : {};
         const item = response.locals.bundleItem;
-        const { error: applyError } = await CommunityHub.applyItem(item, {
-          ...options,
-          currentUser: response.locals?.user,
+        const {
+          success,
+          error: applyError,
+          status,
+        } = await CommunityHub.applyItem(item, {
+          ...safeOptions,
+          currentUser: response.locals?.user ?? null,
+          multiUserMode: Boolean(multiUserMode(response)),
         });
-        if (applyError) throw new Error(applyError);
+        if (!success || applyError) {
+          return response.status(status || 500).json({
+            success: false,
+            error: applyError || "Failed to apply item.",
+          });
+        }
 
         await Telemetry.sendTelemetry("community_hub_import", {
           itemType: response.locals.bundleItem.itemType,

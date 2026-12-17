@@ -1,4 +1,5 @@
 const ImportedPlugin = require("../utils/agents/imported");
+const { PERMISSIONS, userCan } = require("../utils/permissions");
 
 /**
  * An interface to the AnythingLLM Community Hub external API.
@@ -104,21 +105,88 @@ const CommunityHub = {
    * @param {object} item - The item to apply.
    * @param {object} options - Additional options for applying the item.
    * @param {object|null} options.currentUser - The current user object.
-   * @returns {Promise<{success: boolean, error: string | null}>}
+   * @param {boolean} [options.multiUserMode] - Whether multi-user mode is active.
+   * @returns {Promise<{success: boolean, error: string | null, status?: number}>}
    */
   applyItem: async function (item, options = {}) {
-    if (!item) return { success: false, error: "Item is required" };
+    if (!item)
+      return { success: false, error: "Item is required", status: 400 };
 
     if (item.itemType === "system-prompt") {
-      if (!options?.workspaceSlug)
-        return { success: false, error: "Workspace slug is required" };
+      const { SystemSettings } = require("./systemSettings");
+      const isMultiUser =
+        Boolean(options?.currentUser) ||
+        Boolean(options?.multiUserMode) ||
+        (await SystemSettings.isMultiUserMode());
+
+      if (
+        isMultiUser &&
+        (!options?.currentUser ||
+          !userCan(options.currentUser, PERMISSIONS.workspacesManage))
+      ) {
+        return {
+          success: false,
+          error: "You do not have permission to update workspace prompts.",
+          status: 403,
+        };
+      }
+
+      const workspaceSlug =
+        typeof options?.workspaceSlug === "string"
+          ? options.workspaceSlug.trim()
+          : "";
+      if (!workspaceSlug)
+        return {
+          success: false,
+          error: "Workspace slug is required",
+          status: 400,
+        };
+
+      if (typeof item.prompt !== "string" || !item.prompt.trim())
+        return {
+          success: false,
+          error: "System prompt is required",
+          status: 400,
+        };
 
       const { Workspace } = require("./workspace");
-      const workspace = await Workspace.get({
-        slug: String(options.workspaceSlug),
-      });
-      if (!workspace) return { success: false, error: "Workspace not found" };
-      await Workspace.update(workspace.id, { openAiPrompt: item.prompt });
+      let workspace = null;
+      if (!isMultiUser) {
+        workspace = await Workspace.get(
+          { slug: workspaceSlug },
+          { includeDocuments: false }
+        );
+      } else if (
+        userCan(options.currentUser, PERMISSIONS.workspacesViewAll) ||
+        (Number.isInteger(options.currentUser?.id) &&
+          options.currentUser.id > 0)
+      ) {
+        workspace = await Workspace.getWithUser(
+          options.currentUser,
+          { slug: workspaceSlug },
+          { includeDocuments: false }
+        );
+      }
+      if (!workspace)
+        return { success: false, error: "Workspace not found", status: 404 };
+
+      const { workspace: updatedWorkspace, message } = await Workspace.update(
+        workspace.id,
+        { openAiPrompt: item.prompt }
+      );
+      if (!updatedWorkspace || message) {
+        return {
+          success: false,
+          error: message || "Failed to update workspace",
+          status: 500,
+        };
+      }
+
+      await Workspace.trackChange(
+        workspace,
+        { openAiPrompt: item.prompt },
+        options?.currentUser ?? null
+      );
       return { success: true, error: null };
     }
 
