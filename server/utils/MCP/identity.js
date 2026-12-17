@@ -38,7 +38,7 @@ const ALL_FIELDS = Object.keys(IDENTITY_FIELDS);
 const RESERVED_HEADER_PREFIX = "x-anythingllm-";
 const IDENTITY_META_KEY = "com.anythingllm/identity";
 
-/** @type {AsyncLocalStorage<{headers: Record<string, string>}>} */
+/** @type {AsyncLocalStorage<{headers: Record<string, string>, stripReserved?: boolean}|undefined>} */
 const requestIdentity = new AsyncLocalStorage();
 
 /** @type {WeakMap<object, Promise<{username: string, role: string}|null>>} */
@@ -56,24 +56,50 @@ function forwardIdentityFields(value) {
   );
 }
 
+const USER_FETCH_ERROR = Symbol("USER_FETCH_ERROR");
+
+/**
+ * Fetch the active user's username and role. Returns null when the user is
+ * missing or suspended, or USER_FETCH_ERROR when the lookup throws.
+ * @param {number} userId
+ * @returns {Promise<{username: string, role: string}|null|symbol>}
+ */
+async function fetchUser(userId) {
+  try {
+    const { User } = require("../../models/user");
+    const user = await User.get({ id: userId });
+    return user && !user.suspended
+      ? { username: user.username, role: user.role }
+      : null;
+  } catch {
+    return USER_FETCH_ERROR;
+  }
+}
+
 /**
  * Only looked up when user.username or user.role is forwarded. Cached per
- * agent session.
+ * agent session unless `fresh` is true. Transient lookup errors are not cached.
  * @param {object} aibitat
  * @param {number} userId
+ * @param {{fresh?: boolean}} [options]
  * @returns {Promise<{username: string, role: string}|null>}
  */
-function lookupUser(aibitat, userId) {
-  if (!userCache.has(aibitat)) {
-    const { User } = require("../../models/user");
-    userCache.set(
-      aibitat,
-      User.get({ id: userId })
-        .then((user) =>
-          user ? { username: user.username, role: user.role } : null
-        )
-        .catch(() => null)
+function lookupUser(aibitat, userId, { fresh = false } = {}) {
+  if (fresh) {
+    if (aibitat && typeof aibitat === "object") userCache.delete(aibitat);
+    return fetchUser(userId).then((res) =>
+      res === USER_FETCH_ERROR ? null : res
     );
+  }
+  if (!userCache.has(aibitat)) {
+    const pending = fetchUser(userId).then((res) => {
+      if (res === USER_FETCH_ERROR) {
+        if (userCache.get(aibitat) === pending) userCache.delete(aibitat);
+        return null;
+      }
+      return res;
+    });
+    userCache.set(aibitat, pending);
   }
   return userCache.get(aibitat);
 }
@@ -93,17 +119,28 @@ function headerValue(value) {
  * @param {string[]} fields
  * @param {object} aibitat
  * @param {object} invocation
+ * @param {{fresh?: boolean}} [options]
  * @returns {Promise<Record<string, string|number|null|undefined>>}
  */
-async function identityValues(fields, aibitat, invocation) {
+async function identityValues(
+  fields,
+  aibitat,
+  invocation,
+  { fresh = false } = {}
+) {
   const values = {};
   const userId = invocation.user_id ? Number(invocation.user_id) : null;
   if (userId) {
-    values["user.id"] = userId;
     if (fields.includes("user.username") || fields.includes("user.role")) {
-      const user = await lookupUser(aibitat, userId);
-      values["user.username"] = user?.username;
-      values["user.role"] = user?.role;
+      const user = await lookupUser(aibitat, userId, { fresh });
+      if (user) {
+        values["user.id"] = userId;
+        values["user.username"] = user.username;
+        values["user.role"] = user.role;
+      }
+    } else if (fields.includes("user.id")) {
+      // user.id-only configs intentionally avoid a DB lookup.
+      values["user.id"] = userId;
     }
   }
   if (invocation.workspace?.id) {
@@ -117,13 +154,16 @@ async function identityValues(fields, aibitat, invocation) {
  * Build the identity to forward to one MCP server for an agent session.
  * @param {string[]} fields - from forwardIdentityFields
  * @param {object|null} aibitat - carries `handlerProps.invocation`
+ * @param {{fresh?: boolean}} [options] - set `fresh: true` to bypass session cache
  * @returns {Promise<{headers: Record<string, string>, _meta: object}|null>}
  */
-async function resolveMCPIdentity(fields, aibitat) {
+async function resolveMCPIdentity(fields, aibitat, options = {}) {
   const invocation = aibitat?.handlerProps?.invocation;
-  if (!fields.length || !invocation) return null;
+  if (!fields?.length || !invocation) return null;
 
-  const values = await identityValues(fields, aibitat, invocation);
+  const values = await identityValues(fields, aibitat, invocation, {
+    fresh: Boolean(options?.fresh),
+  });
   const identity = {};
   const headers = {};
   for (const field of fields) {
@@ -143,11 +183,18 @@ async function resolveMCPIdentity(fields, aibitat) {
  * @template T
  * @param {{headers: Record<string, string>}|null} identity
  * @param {() => Promise<T>} fn
+ * @param {{stripReserved?: boolean}} [options]
  * @returns {Promise<T>}
  */
-function withMCPIdentity(identity, fn) {
-  if (!identity) return fn();
-  return requestIdentity.run({ headers: identity.headers }, fn);
+function withMCPIdentity(identity, fn, { stripReserved = false } = {}) {
+  if (!identity && !stripReserved) return requestIdentity.run(undefined, fn);
+  return requestIdentity.run(
+    {
+      headers: identity?.headers || {},
+      stripReserved: Boolean(identity || stripReserved),
+    },
+    fn
+  );
 }
 
 /**
@@ -157,10 +204,17 @@ function withMCPIdentity(identity, fn) {
  * @param {RequestInit} [init]
  */
 function identityFetch(url, init = {}) {
-  const forwarded = requestIdentity.getStore()?.headers;
-  if (!forwarded) return fetch(url, init);
+  const store = requestIdentity.getStore();
+  if (!store) return fetch(url, init);
   const headers = new Headers(init.headers);
-  for (const [key, value] of Object.entries(forwarded)) headers.set(key, value);
+  if (store.stripReserved) {
+    for (const key of [...headers.keys()]) {
+      if (key.toLowerCase().startsWith(RESERVED_HEADER_PREFIX))
+        headers.delete(key);
+    }
+  }
+  for (const [key, value] of Object.entries(store.headers))
+    headers.set(key, value);
   return fetch(url, { ...init, headers });
 }
 

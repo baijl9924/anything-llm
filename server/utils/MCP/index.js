@@ -77,15 +77,15 @@ class MCPCompatibilityLayer extends MCPHypervisor {
     const mcp = this.mcps[name];
     if (!mcp) return null;
 
-    const identity = await resolveMCPIdentity(
-      this.getForwardIdentityFields(name),
-      aibitat
-    );
+    const forwardFields = this.getForwardIdentityFields(name);
+    const identity = await resolveMCPIdentity(forwardFields, aibitat);
 
     let tools;
     try {
-      tools = await withMCPIdentity(identity, () =>
-        listAllMCPTools(mcp, identity?._meta)
+      tools = await withMCPIdentity(
+        identity,
+        () => listAllMCPTools(mcp, identity?._meta),
+        { stripReserved: forwardFields.length > 0 }
       );
     } catch (error) {
       this.log(`Failed to list tools for MCP server ${name}:`, error);
@@ -121,7 +121,6 @@ class MCPCompatibilityLayer extends MCPHypervisor {
               aibitat.function({
                 super: aibitat,
                 name: `${name}-${tool.name}`,
-                controller: new AbortController(),
                 description: tool.description,
                 isMCPTool: true,
                 examples: [],
@@ -130,8 +129,32 @@ class MCPCompatibilityLayer extends MCPHypervisor {
                   ...tool.inputSchema,
                 },
                 handler: async function (args = {}) {
+                  const signal = aibitat?.abortController?.signal;
+                  const isAborted = () =>
+                    Boolean(aibitat?._aborted || signal?.aborted);
+                  const cancelTool = () => {
+                    aibitat.handlerProps?.log?.(
+                      `MCP server: ${name}:${tool.name} was cancelled`
+                    );
+                    return `The tool ${name}:${tool.name} was cancelled.`;
+                  };
                   try {
+                    if (isAborted()) return cancelTool();
+
                     const mcpLayer = new MCPCompatibilityLayer();
+                    if (!mcpLayer.mcps[name])
+                      throw new Error(
+                        `MCP server ${name} is not currently running`
+                      );
+
+                    const callFields = mcpLayer.getForwardIdentityFields(name);
+                    const callIdentity = await resolveMCPIdentity(
+                      callFields,
+                      aibitat,
+                      { fresh: true }
+                    );
+                    if (isAborted()) return cancelTool();
+
                     const currentMcp = mcpLayer.mcps[name];
                     if (!currentMcp)
                       throw new Error(
@@ -145,17 +168,51 @@ class MCPCompatibilityLayer extends MCPHypervisor {
                     aibitat.introspect(
                       `Executing MCP server: ${name} with ${JSON.stringify(args, null, 2)}`
                     );
-                    const result = await withMCPIdentity(identity, () =>
-                      currentMcp.callTool(
-                        {
-                          name: tool.name,
-                          arguments: args,
-                          ...(identity && { _meta: identity._meta }),
-                        },
-                        undefined,
-                        { timeout: mcpLayer.getToolCallTimeout(name) }
-                      )
-                    );
+
+                    // Bridge the session signal into a per-call controller so
+                    // completed calls detach their listener and never fire
+                    // spurious notifications/cancelled when the session closes.
+                    let callController;
+                    let onAbort;
+                    if (signal) {
+                      callController = new AbortController();
+                      onAbort = () => callController.abort(signal.reason);
+                      if (signal.aborted) callController.abort(signal.reason);
+                      else
+                        signal.addEventListener("abort", onAbort, {
+                          once: true,
+                        });
+                    }
+                    let result;
+                    try {
+                      result = await withMCPIdentity(
+                        callIdentity,
+                        () =>
+                          currentMcp.callTool(
+                            {
+                              name: tool.name,
+                              arguments: args,
+                              ...(callIdentity && {
+                                _meta: callIdentity._meta,
+                              }),
+                            },
+                            undefined,
+                            {
+                              timeout: mcpLayer.getToolCallTimeout(name),
+                              ...(callController && {
+                                signal: callController.signal,
+                              }),
+                            }
+                          ),
+                        { stripReserved: callFields.length > 0 }
+                      );
+                    } finally {
+                      if (signal && onAbort)
+                        signal.removeEventListener("abort", onAbort);
+                    }
+
+                    if (isAborted()) return cancelTool();
+
                     aibitat.handlerProps.log(
                       `MCP server: ${name}:${tool.name} completed successfully`,
                       result
@@ -165,6 +222,7 @@ class MCPCompatibilityLayer extends MCPHypervisor {
                     );
                     return MCPCompatibilityLayer.returnMCPResult(result);
                   } catch (error) {
+                    if (isAborted()) return cancelTool();
                     aibitat.handlerProps.log(
                       `MCP server: ${name}:${tool.name} failed with error:`,
                       error
