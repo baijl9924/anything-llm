@@ -102,7 +102,30 @@ function filenameFromURL(urlObj, mimeType = null) {
   return WINDOWS_RESERVED_NAME.test(filename) ? `_${filename}` : filename;
 }
 
+/**
+ * Prepends a unique prefix to a hotdir filename while keeping the result
+ * within MAX_FILENAME_BYTES and preserving any recognized file extension.
+ * @param {string} filename
+ * @param {string} prefix
+ * @returns {string}
+ */
+function prefixedHotdirFilename(filename, prefix) {
+  let result;
+  if (Buffer.byteLength(`${prefix}${filename}`) <= MAX_FILENAME_BYTES) {
+    result = `${prefix}${filename}`;
+  } else {
+    const rawExt = path.extname(filename).toLowerCase();
+    const ext = SUPPORTED_FILETYPE_CONVERTERS.hasOwnProperty(rawExt)
+      ? rawExt
+      : "";
+    const stem = ext ? filename.slice(0, -ext.length) : filename;
+    result = fitToByteLimit(`${prefix}${stem}`, ext);
+  }
+  return WINDOWS_RESERVED_NAME.test(result) ? `_${result}` : result;
+}
+
 module.exports = {
   mimeToExtension,
   filenameFromURL,
+  prefixedHotdirFilename,
 };

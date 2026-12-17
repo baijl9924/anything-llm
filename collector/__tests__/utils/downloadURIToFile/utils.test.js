@@ -2,6 +2,7 @@ process.env.STORAGE_DIR = "test-storage"; // needed for tests to run
 const {
   mimeToExtension,
   filenameFromURL,
+  prefixedHotdirFilename,
 } = require("../../../utils/downloadURIToFile/utils");
 
 const nameFor = (url, mimeType = null) =>
@@ -158,5 +159,34 @@ describe("filenameFromURL", () => {
       expect(Buffer.byteLength(result)).toBeLessThanOrEqual(255);
       expect(result.endsWith(".pdf")).toBe(true);
     });
+  });
+});
+
+describe("prefixedHotdirFilename", () => {
+  test("prepends prefix directly when within 255 bytes", () => {
+    expect(prefixedHotdirFilename("example.com-report.pdf", "a1b2c3d4-")).toBe(
+      "a1b2c3d4-example.com-report.pdf"
+    );
+  });
+
+  test("truncates multi-byte UTF-8 names at grapheme boundaries while preserving extension", () => {
+    const base = nameFor(
+      `https://example.com/${"关于印发工作要点的通知".repeat(20)}.pdf`
+    );
+    const prefixed = prefixedHotdirFilename(base, "a1b2c3d4-");
+    expect(prefixed.startsWith("a1b2c3d4-")).toBe(true);
+    expect(prefixed.endsWith(".pdf")).toBe(true);
+    expect(Buffer.byteLength(prefixed)).toBeLessThanOrEqual(255);
+  });
+
+  test("truncates long extensionless names without treating host dots as an extension", () => {
+    const base = nameFor(`https://example.com/${"a".repeat(400)}`);
+    const prefixed = prefixedHotdirFilename(base, "a1b2c3d4-");
+    expect(prefixed.startsWith("a1b2c3d4-example.com-")).toBe(true);
+    expect(Buffer.byteLength(prefixed)).toBeLessThanOrEqual(255);
+  });
+
+  test("guards Windows reserved names even if called with an empty prefix", () => {
+    expect(prefixedHotdirFilename("con.pdf", "")).toBe("_con.pdf");
   });
 });

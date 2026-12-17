@@ -164,7 +164,13 @@ async function processAsFile({
    */
   const processSingleFileResult = await processSingleFile(
     targetFilename,
-    { ...options, parseOnly: saveAsDocument === false },
+    {
+      ...options,
+      parseOnly: saveAsDocument === false,
+      ...(!options?.originalFilename && fileContentResult.originalFilename
+        ? { originalFilename: fileContentResult.originalFilename }
+        : {}),
+    },
     metadata
   );
   if (!processSingleFileResult.success) {
