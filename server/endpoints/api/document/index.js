@@ -7,11 +7,10 @@ const { handleAPIFileUpload } = require("../../../utils/files/multer");
 const {
   findDocumentInDocuments,
   getDocumentsByFolder,
-  normalizePath,
   isWithin,
   moveProcessedDocsToFolder,
   normalizeFolderName,
-  isFolderFilePath,
+  moveDocumentFiles,
   viewLocalFiles,
 } = require("../../../utils/files");
 const { reqBody, safeJsonParse, queryParams } = require("../../../utils/http");
@@ -1163,63 +1162,18 @@ function apiDocumentEndpoints(app) {
       }
       */
       try {
-        const { files } = reqBody(request);
-        const invalidMove = files.find(({ to }) => !isFolderFilePath(to));
-        if (invalidMove) {
-          response.status(400).json({
-            success: false,
-            message: `Invalid destination "${invalidMove.to}". Files can only be moved into a top-level folder (folder/file.json).`,
-          });
+        let body;
+        try {
+          body = reqBody(request);
+        } catch {
+          response
+            .status(400)
+            .json({ success: false, message: "Invalid JSON request body." });
           return;
         }
-
-        const docpaths = files.map(({ from }) => from);
-        const documents = await Document.where({ docpath: { in: docpaths } });
-        const embeddedFiles = documents.map((doc) => doc.docpath);
-        const moveableFiles = files.filter(
-          ({ from }) => !embeddedFiles.includes(from)
-        );
-        const movePromises = moveableFiles.map(({ from, to }) => {
-          const sourcePath = path.join(documentsPath, normalizePath(from));
-          const destinationPath = path.join(documentsPath, normalizePath(to));
-          return new Promise((resolve, reject) => {
-            if (
-              !isWithin(documentsPath, sourcePath) ||
-              !isWithin(documentsPath, destinationPath)
-            )
-              return reject("Invalid file location");
-
-            fs.rename(sourcePath, destinationPath, (err) => {
-              if (err) {
-                console.error(`Error moving file ${from} to ${to}:`, err);
-                reject(err);
-              } else {
-                resolve();
-              }
-            });
-          });
-        });
-        Promise.all(movePromises)
-          .then(() => {
-            const unmovableCount = files.length - moveableFiles.length;
-            if (unmovableCount > 0) {
-              response.status(200).json({
-                success: true,
-                message: `${unmovableCount}/${files.length} files not moved. Unembed them from all workspaces.`,
-              });
-            } else {
-              response.status(200).json({
-                success: true,
-                message: null,
-              });
-            }
-          })
-          .catch((err) => {
-            console.error("Error moving files:", err);
-            response
-              .status(500)
-              .json({ success: false, message: "Failed to move some files." });
-          });
+        const { files } = body || {};
+        const { status, success, message } = await moveDocumentFiles(files);
+        response.status(status).json({ success, message });
       } catch (e) {
         console.error(e);
         response

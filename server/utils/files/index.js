@@ -418,20 +418,562 @@ function normalizeFolderName(folderName = "") {
   return folder;
 }
 
+const IS_CASE_INSENSITIVE_FS =
+  process.platform === "win32" || process.platform === "darwin";
+
+function hasControlChars(value) {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+/**
+ * Formats an invalid user-supplied path safely for HTTP 400 messages without
+ * reflecting unbounded payloads or ASCII control characters.
+ * @param {string} value
+ * @returns {string}
+ */
+function formatPathForError(value) {
+  let sanitized = "";
+  for (let i = 0; i < value.length && sanitized.length < 129; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) continue;
+    sanitized += value[i];
+  }
+  return sanitized.length > 128 ? `${sanitized.slice(0, 128)}...` : sanitized;
+}
+
+/**
+ * Normalizes a canonical `folder/file` path into a lookup key suitable for
+ * deduplication and embedded-document lock comparisons.
+ * @param {string} canonicalPath
+ * @param {boolean} [caseInsensitive]
+ * @returns {string}
+ */
+function docpathKey(canonicalPath, caseInsensitive = IS_CASE_INSENSITIVE_FS) {
+  const normalized = canonicalPath.normalize("NFC");
+  return caseInsensitive ? normalized.toLowerCase() : normalized;
+}
+
+/**
+ * Normalizes a relative document path into canonical `folder/file` form using
+ * POSIX path semantics, or returns null if invalid.
+ * Rejects non-strings, ASCII control characters, backslashes, colons (drive
+ * prefixes / NTFS ADS), parent-directory traversal (`..`), trailing slashes,
+ * leading/trailing spaces or trailing dots on segments, overlong segments
+ * (>255 UTF-8 bytes), and anything that does not resolve to strictly two
+ * non-empty segments (`<folder>/<file>`).
+ * @param {string} docPath
+ * @returns {string|null}
+ */
+function normalizeFolderFilePath(docPath = "") {
+  if (typeof docPath !== "string") return null;
+  const trimmed = docPath.trim();
+  if (
+    !trimmed ||
+    hasControlChars(trimmed) ||
+    trimmed.includes("\\") ||
+    trimmed.includes(":")
+  )
+    return null;
+
+  const rawSegments = trimmed.split("/");
+  if (
+    rawSegments.some((seg) => seg.trim() === "..") ||
+    rawSegments[rawSegments.length - 1] === "" ||
+    rawSegments[rawSegments.length - 1].trim() === "."
+  )
+    return null;
+
+  const normalized = path.posix.normalize(trimmed).replace(/^\/+/, "");
+  if (!normalized || normalized.endsWith("/")) return null;
+
+  const segments = normalized.split("/");
+  if (
+    segments.length !== 2 ||
+    segments.some(
+      (seg) =>
+        !seg ||
+        seg !== seg.trim() ||
+        seg === "." ||
+        seg === ".." ||
+        seg.endsWith(".") ||
+        Buffer.byteLength(seg, "utf8") > 255
+    )
+  )
+    return null;
+
+  return `${segments[0]}/${segments[1]}`;
+}
+
+/**
+ * Normalizes a `docpath` read from `workspace_documents`, tolerating legacy
+ * Windows backslash separators stored by older upload paths.
+ * @param {string} rawDocpath
+ * @returns {string|null}
+ */
+function normalizeStoredDocpath(rawDocpath) {
+  if (typeof rawDocpath !== "string") return null;
+  return normalizeFolderFilePath(rawDocpath.replace(/\\/g, "/"));
+}
+
 /**
  * Checks that a relative document path is exactly `folder/file`.
  * @param {string} docPath
  * @returns {boolean}
  */
 function isFolderFilePath(docPath = "") {
+  return normalizeFolderFilePath(docPath) !== null;
+}
+
+/**
+ * Checks whether any filesystem entry (including a dangling symlink) exists at
+ * `targetPath`.
+ * @param {string} targetPath
+ * @returns {Promise<boolean>}
+ */
+async function pathEntryExists(targetPath) {
   try {
-    const segments = normalizePath(String(docPath ?? ""))
-      .replace(/^[\\/]+|[\\/]+$/g, "")
-      .split(/[\\/]/);
-    return segments.length === 2 && segments.every(Boolean);
-  } catch {
-    return false;
+    await fs.promises.lstat(targetPath);
+    return true;
+  } catch (e) {
+    if (e && e.code === "ENOENT") return false;
+    throw e;
   }
+}
+
+/**
+ * Moves a regular file without overwriting an existing destination. Uses
+ * `link` + `unlink` so concurrent moves receive an atomic EEXIST. When hard
+ * links are unsupported or blocked (e.g. EXDEV or Linux protected_hardlinks),
+ * re-verifies the source is a regular file and falls back to `copyFile` with
+ * `COPYFILE_EXCL` (`O_CREAT | O_EXCL`) + `unlink` so overwrites and directory
+ * moves remain impossible.
+ * @param {string} sourcePath
+ * @param {string} destinationPath
+ * @returns {Promise<void>}
+ */
+async function moveFileNoOverwrite(sourcePath, destinationPath) {
+  try {
+    await fs.promises.link(sourcePath, destinationPath);
+  } catch (err) {
+    if (!err || !["EXDEV", "EPERM", "ENOTSUP", "ENOSYS"].includes(err.code)) {
+      throw err;
+    }
+    const stat = await fs.promises.lstat(sourcePath);
+    if (!stat.isFile()) {
+      const invalid = new Error("Only regular files can be moved.");
+      invalid.code = "EINVAL";
+      throw invalid;
+    }
+    await fs.promises.copyFile(
+      sourcePath,
+      destinationPath,
+      fs.constants.COPYFILE_EXCL
+    );
+  }
+
+  try {
+    await fs.promises.unlink(sourcePath);
+  } catch (err) {
+    await fs.promises.unlink(destinationPath).catch(() => {});
+    throw err;
+  }
+}
+
+/**
+ * Validates, checks embedded-document locks against canonical docpaths (fail
+ * closed), and moves document files within `basePath` (defaulting to
+ * `documentsPath`). Pre-flight validates all moveable entries asynchronously
+ * before mutating disk and rolls back completed moves if a mid-batch failure
+ * occurs.
+ * @param {Array<{from: string, to: string}>} files
+ * @param {string} [basePath]
+ * @param {{ caseInsensitive?: boolean }} [options]
+ * @returns {Promise<{status: number, success: boolean, message: string|null}>}
+ */
+async function moveDocumentFiles(
+  files,
+  basePath = documentsPath,
+  { caseInsensitive = IS_CASE_INSENSITIVE_FS } = {}
+) {
+  if (!Array.isArray(files)) {
+    return {
+      status: 400,
+      success: false,
+      message:
+        "Invalid files payload. Expected an array of { from, to } items.",
+    };
+  }
+
+  if (files.length === 0) {
+    return { status: 200, success: true, message: null };
+  }
+
+  const normalizedFiles = [];
+  const seenFroms = new Set();
+  const seenTos = new Set();
+
+  for (const item of files) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      return {
+        status: 400,
+        success: false,
+        message:
+          "Invalid file move entry. Each item must have string `from` and `to` paths.",
+      };
+    }
+
+    const from = normalizeFolderFilePath(item.from);
+    if (!from) {
+      return {
+        status: 400,
+        success: false,
+        message:
+          typeof item.from === "string"
+            ? `Invalid source "${formatPathForError(item.from)}". Files can only be moved from a top-level folder (folder/file.json).`
+            : "Invalid source path. Files can only be moved from a top-level folder (folder/file.json).",
+      };
+    }
+
+    const to = normalizeFolderFilePath(item.to);
+    if (!to) {
+      return {
+        status: 400,
+        success: false,
+        message:
+          typeof item.to === "string"
+            ? `Invalid destination "${formatPathForError(item.to)}". Files can only be moved into a top-level folder (folder/file.json).`
+            : "Invalid destination path. Files can only be moved into a top-level folder (folder/file.json).",
+      };
+    }
+
+    const fromKey = docpathKey(from, caseInsensitive);
+    const toKey = docpathKey(to, caseInsensitive);
+
+    if (seenFroms.has(fromKey)) {
+      return {
+        status: 400,
+        success: false,
+        message: `Duplicate source "${from}" in move request.`,
+      };
+    }
+    if (seenTos.has(toKey)) {
+      return {
+        status: 400,
+        success: false,
+        message: `Duplicate destination "${to}" in move request.`,
+      };
+    }
+
+    seenFroms.add(fromKey);
+    seenTos.add(toKey);
+    normalizedFiles.push({ from, to, fromKey, toKey });
+  }
+
+  const lookupDocpaths = [
+    ...new Set(normalizedFiles.flatMap(({ from, to }) => [from, to])),
+  ];
+  const heldDocpaths = await Document.embeddedDocpaths(lookupDocpaths, {
+    caseInsensitive,
+  });
+  const embeddedKeys = new Set();
+  for (const rawDocpath of heldDocpaths) {
+    if (typeof rawDocpath !== "string") continue;
+    embeddedKeys.add(docpathKey(rawDocpath, caseInsensitive));
+    const canonical = normalizeStoredDocpath(rawDocpath);
+    if (canonical) embeddedKeys.add(docpathKey(canonical, caseInsensitive));
+  }
+
+  const moveableFiles = normalizedFiles.filter(
+    ({ fromKey }) => !embeddedKeys.has(fromKey)
+  );
+  let unmovableCount = normalizedFiles.length - moveableFiles.length;
+
+  if (moveableFiles.length === 0) {
+    return {
+      status: 200,
+      success: true,
+      message: `${unmovableCount}/${normalizedFiles.length} files not moved. Unembed them from all workspaces.`,
+    };
+  }
+
+  let realBase;
+  try {
+    realBase = await fs.promises.realpath(basePath);
+  } catch (e) {
+    if (e && e.code === "ENOENT") {
+      return {
+        status: 404,
+        success: false,
+        message: `Source file "${moveableFiles[0].from}" does not exist.`,
+      };
+    }
+    throw e;
+  }
+
+  const validatedDirs = new Map();
+  async function validateTopLevelDir(folderName, role) {
+    const cached = validatedDirs.get(folderName);
+    if (cached) {
+      if (cached.ok) return { ok: true, dirPath: cached.dirPath };
+      return cached.errorFor(role);
+    }
+
+    const dirPath = path.join(basePath, folderName);
+    if (!isWithin(basePath, dirPath)) {
+      const result = {
+        ok: false,
+        errorFor: () => ({
+          status: 400,
+          success: false,
+          message: "Invalid file location.",
+        }),
+      };
+      validatedDirs.set(folderName, result);
+      return result.errorFor(role);
+    }
+
+    let stat;
+    try {
+      stat = await fs.promises.lstat(dirPath);
+    } catch (e) {
+      if (e && e.code === "ENOENT") {
+        const result = {
+          ok: false,
+          errorFor: (r) =>
+            r === "source"
+              ? {
+                  status: 404,
+                  success: false,
+                  message: `Source folder "${folderName}" does not exist.`,
+                }
+              : {
+                  status: 400,
+                  success: false,
+                  message: `Destination folder "${folderName}" does not exist.`,
+                },
+        };
+        validatedDirs.set(folderName, result);
+        return result.errorFor(role);
+      }
+      if (e && ["ENAMETOOLONG", "EINVAL", "ENOTDIR"].includes(e.code)) {
+        const result = {
+          ok: false,
+          errorFor: (r) => ({
+            status: 400,
+            success: false,
+            message: `Invalid ${r} folder "${folderName}".`,
+          }),
+        };
+        validatedDirs.set(folderName, result);
+        return result.errorFor(role);
+      }
+      throw e;
+    }
+
+    if (!stat.isDirectory()) {
+      const result = {
+        ok: false,
+        errorFor: (r) => ({
+          status: 400,
+          success: false,
+          message: `Invalid ${r} folder "${folderName}".`,
+        }),
+      };
+      validatedDirs.set(folderName, result);
+      return result.errorFor(role);
+    }
+
+    const realDir = await fs.promises.realpath(dirPath);
+    if (!isWithin(realBase, realDir)) {
+      const result = {
+        ok: false,
+        errorFor: () => ({
+          status: 400,
+          success: false,
+          message: "Invalid file location.",
+        }),
+      };
+      validatedDirs.set(folderName, result);
+      return result.errorFor(role);
+    }
+
+    validatedDirs.set(folderName, { ok: true, dirPath });
+    return { ok: true, dirPath };
+  }
+
+  const plannedMoves = [];
+  for (const { from, to, fromKey, toKey } of moveableFiles) {
+    const [sourceFolder, sourceFile] = from.split("/");
+    const [destFolder, destFile] = to.split("/");
+
+    const sourceDirResult = await validateTopLevelDir(sourceFolder, "source");
+    if (!sourceDirResult.ok) return sourceDirResult;
+
+    const sourcePath = path.join(sourceDirResult.dirPath, sourceFile);
+    if (!isWithin(basePath, sourcePath)) {
+      return {
+        status: 400,
+        success: false,
+        message: "Invalid file location.",
+      };
+    }
+
+    let sourceStat;
+    try {
+      sourceStat = await fs.promises.lstat(sourcePath);
+    } catch (e) {
+      if (e && e.code === "ENOENT") {
+        return {
+          status: 404,
+          success: false,
+          message: `Source file "${from}" does not exist.`,
+        };
+      }
+      if (e && ["ENAMETOOLONG", "EINVAL", "ENOTDIR"].includes(e.code)) {
+        return {
+          status: 400,
+          success: false,
+          message: `Invalid source "${from}".`,
+        };
+      }
+      throw e;
+    }
+    if (!sourceStat.isFile()) {
+      return {
+        status: 400,
+        success: false,
+        message: `Invalid source "${from}". Only regular files can be moved.`,
+      };
+    }
+
+    const realSourcePath = await fs.promises.realpath(sourcePath);
+    if (!isWithin(realBase, realSourcePath)) {
+      return {
+        status: 400,
+        success: false,
+        message: "Invalid file location.",
+      };
+    }
+
+    const realRelFrom = path
+      .relative(realBase, realSourcePath)
+      .split(path.sep)
+      .join("/");
+    if (embeddedKeys.has(docpathKey(realRelFrom, caseInsensitive))) {
+      unmovableCount += 1;
+      continue;
+    }
+
+    if (fromKey === toKey) continue;
+
+    if (embeddedKeys.has(toKey)) {
+      return {
+        status: 409,
+        success: false,
+        message: `Destination "${to}" is already an embedded document.`,
+      };
+    }
+
+    const destDirResult = await validateTopLevelDir(destFolder, "destination");
+    if (!destDirResult.ok) return destDirResult;
+
+    const destinationPath = path.join(destDirResult.dirPath, destFile);
+    if (!isWithin(basePath, destinationPath)) {
+      return {
+        status: 400,
+        success: false,
+        message: "Invalid file location.",
+      };
+    }
+
+    let destExists;
+    try {
+      destExists = await pathEntryExists(destinationPath);
+    } catch (e) {
+      if (e && ["ENAMETOOLONG", "EINVAL", "ENOTDIR"].includes(e.code)) {
+        return {
+          status: 400,
+          success: false,
+          message: `Invalid destination "${to}".`,
+        };
+      }
+      throw e;
+    }
+    if (destExists) {
+      return {
+        status: 409,
+        success: false,
+        message: `Destination "${to}" already exists.`,
+      };
+    }
+
+    plannedMoves.push({ from, to, sourcePath, destinationPath });
+  }
+
+  const completedMoves = [];
+  for (const move of plannedMoves) {
+    try {
+      await moveFileNoOverwrite(move.sourcePath, move.destinationPath);
+      completedMoves.push(move);
+    } catch (err) {
+      let rollbackFailed = false;
+      for (let i = completedMoves.length - 1; i >= 0; i -= 1) {
+        const done = completedMoves[i];
+        try {
+          await moveFileNoOverwrite(done.destinationPath, done.sourcePath);
+        } catch (rollbackErr) {
+          rollbackFailed = true;
+          console.error(
+            `Error rolling back moved file ${done.to} to ${done.from}:`,
+            rollbackErr
+          );
+        }
+      }
+
+      if (rollbackFailed) {
+        return {
+          status: 500,
+          success: false,
+          message:
+            "Failed to move some files and could not roll back all completed moves.",
+        };
+      }
+      if (err && err.code === "EEXIST") {
+        return {
+          status: 409,
+          success: false,
+          message: `Destination "${move.to}" already exists.`,
+        };
+      }
+      if (err && err.code === "EINVAL") {
+        return {
+          status: 400,
+          success: false,
+          message: `Invalid source "${move.from}". Only regular files can be moved.`,
+        };
+      }
+      console.error(`Error moving file ${move.from} to ${move.to}:`, err);
+      return {
+        status: 500,
+        success: false,
+        message: "Failed to move some files.",
+      };
+    }
+  }
+
+  if (unmovableCount > 0) {
+    return {
+      status: 200,
+      success: true,
+      message: `${unmovableCount}/${normalizedFiles.length} files not moved. Unembed them from all workspaces.`,
+    };
+  }
+
+  return { status: 200, success: true, message: null };
 }
 
 /**
@@ -1033,7 +1575,9 @@ module.exports = {
   GENERATED_IMAGE_FILENAME_PATTERN,
   moveProcessedDocsToFolder,
   normalizeFolderName,
+  normalizeFolderFilePath,
   isFolderFilePath,
+  moveDocumentFiles,
   viewLocalFiles,
   listFolders,
   searchDocuments,

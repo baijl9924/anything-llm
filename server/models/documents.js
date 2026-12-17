@@ -304,6 +304,59 @@ const Document = {
     return held.map((document) => document.docpath);
   },
 
+  /**
+   * Fail-closed lookup of embedded `docpath` rows matching any of `docPaths`.
+   * Chunks `IN` queries to stay below SQLite's bind-variable limit and also
+   * matches by `filename` so legacy non-canonical or Windows backslash rows
+   * cannot evade embedded locks. Propagates database errors to the caller.
+   * @param {string[]} docPaths - Canonical `folder/file` paths.
+   * @param {{ caseInsensitive?: boolean }} [options]
+   * @returns {Promise<string[]>}
+   */
+  embeddedDocpaths: async function (
+    docPaths = [],
+    { caseInsensitive = false } = {}
+  ) {
+    if (!Array.isArray(docPaths) || docPaths.length === 0) return [];
+
+    if (caseInsensitive) {
+      const held = await prisma.workspace_documents.findMany({
+        select: { docpath: true },
+        distinct: ["docpath"],
+      });
+      return held.map((document) => document.docpath);
+    }
+
+    const CHUNK_SIZE = 500;
+    const uniqueDocpaths = [...new Set(docPaths)];
+    const uniqueFilenames = [
+      ...new Set(uniqueDocpaths.map((p) => p.split("/").pop()).filter(Boolean)),
+    ];
+    const found = new Set();
+
+    for (let i = 0; i < uniqueDocpaths.length; i += CHUNK_SIZE) {
+      const chunk = uniqueDocpaths.slice(i, i + CHUNK_SIZE);
+      const held = await prisma.workspace_documents.findMany({
+        where: { docpath: { in: chunk } },
+        select: { docpath: true },
+        distinct: ["docpath"],
+      });
+      for (const document of held) found.add(document.docpath);
+    }
+
+    for (let i = 0; i < uniqueFilenames.length; i += CHUNK_SIZE) {
+      const chunk = uniqueFilenames.slice(i, i + CHUNK_SIZE);
+      const held = await prisma.workspace_documents.findMany({
+        where: { filename: { in: chunk } },
+        select: { docpath: true },
+        distinct: ["docpath"],
+      });
+      for (const document of held) found.add(document.docpath);
+    }
+
+    return [...found];
+  },
+
   count: async function (clause = {}, limit = null) {
     try {
       const count = await prisma.workspace_documents.count({
